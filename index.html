@@ -2354,13 +2354,18 @@ function rcInit(){
     examId: null,
     examName: 'Mid-Term Exam 2026',
     subjects: [
-      {name:'English', total:100, obtained:85},
-      {name:'Mathematics', total:100, obtained:78},
-      {name:'Science', total:100, obtained:90},
-      {name:'Urdu', total:100, obtained:82},
-      {name:'Islamiat', total:50, obtained:44}
+      {name:'English', total:100, obtained:0},
+      {name:'Mathematics', total:100, obtained:0},
+      {name:'Science', total:100, obtained:0},
+      {name:'Urdu', total:100, obtained:0},
+      {name:'Islamiat', total:50, obtained:0}
     ]
   };
+  // v2.1.2: load this student's saved marks right away. Without this the
+  // builder showed the blank-slate defaults (English 85, total 379) even
+  // when real marks were saved (English 88, total 382) — and pressing Save
+  // would have silently overwritten the real marks with the defaults.
+  loadSavedMarks();
 }
 function rcGrade(pct){
   const bands = gradeScaleBoundaries();

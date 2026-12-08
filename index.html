@@ -154,6 +154,19 @@ a{color:inherit;}
 /* ================= APP SHELL ================= */
 #app-screen{display:none;height:100vh;}
 #app-screen.active{display:flex;}
+
+/* ================= PUBLIC ADMISSION FORM (v2.2, no login) ================= */
+#public-screen{min-height:100vh;display:flex;align-items:flex-start;justify-content:center;padding:48px 16px 64px;background:radial-gradient(700px 380px at 100% 0%, #EFE7D2 0%, transparent 60%),var(--paper);}
+.pub-card{width:100%;max-width:520px;background:var(--paper-2);border:1px solid var(--line);border-radius:16px;padding:36px 32px 30px;box-shadow:var(--shadow);}
+.pub-seal{width:64px;height:64px;border-radius:50%;display:flex;align-items:center;justify-content:center;font-weight:800;font-size:28px;font-family:Georgia,serif;margin-bottom:14px;box-shadow:0 2px 8px rgba(0,0,0,.18);}
+.pub-card h2{margin:2px 0 4px;font-size:24px;font-weight:600;color:var(--ink);}
+.pub-card .sub{color:var(--slate-soft);font-size:13.5px;margin-bottom:24px;line-height:1.55;}
+.pub-error{font-size:13px;color:var(--danger);background:var(--danger-bg);border:1px solid #f0c9c9;border-radius:8px;padding:10px 12px;margin-bottom:16px;}
+.pub-done{text-align:center;padding:18px 0 6px;}
+.pub-done .tick{width:64px;height:64px;border-radius:50%;margin:0 auto 16px;display:flex;align-items:center;justify-content:center;font-size:30px;color:#fff;}
+.pub-foot{margin-top:22px;padding-top:14px;border-top:1px solid var(--line);font-size:11.5px;color:var(--slate-soft);text-align:center;}
+/* Honeypot field: invisible to people, tempting to bots. Never display:none (bots skip those). */
+.pub-honeypot{position:absolute;left:-9999px;top:0;width:1px;height:1px;overflow:hidden;}
 .sidebar{
   width:230px;flex-shrink:0;background:linear-gradient(180deg, var(--ink) 0%, #0e1a33 100%);
   color:#E9E4D2;display:flex;flex-direction:column;height:100%;
@@ -190,6 +203,11 @@ a{color:inherit;}
 }
 .topbar .search input{border:none;background:none;outline:none;font-size:13px;width:100%;}
 .topbar .search svg{width:15px;height:15px;color:var(--slate-soft);flex-shrink:0;}
+.topbar .search{position:relative;}
+.search-results{position:absolute;top:calc(100% + 6px);left:0;right:0;background:var(--paper-2);border:1px solid var(--line);border-radius:10px;box-shadow:var(--shadow);z-index:200;overflow:hidden;}
+.search-results .sr-item{display:flex;align-items:center;gap:8px;padding:9px 12px;cursor:pointer;font-size:13px;color:var(--ink);}
+.search-results .sr-item:hover{background:var(--paper);}
+.search-results .sr-tag{flex-shrink:0;font-size:10px;font-weight:800;letter-spacing:.05em;text-transform:uppercase;color:#9c7726;background:#F0EADA;border-radius:99px;padding:2px 8px;}
 .topbar .bell{position:relative;color:var(--slate-soft);cursor:pointer;}
 .topbar .bell svg{width:19px;height:19px;}
 .topbar .bell .dot{position:absolute;top:-2px;right:-2px;width:8px;height:8px;background:var(--maroon);border-radius:50%;border:2px solid var(--paper-2);}
@@ -421,7 +439,8 @@ tbody tr:hover{background:#FBF8EF;}
       <div class="pagetitle" id="pageTitle">Dashboard</div>
       <div class="search">
         <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><circle cx="11" cy="11" r="8"/><line x1="21" y1="21" x2="16.65" y2="16.65"/></svg>
-        <input id="globalSearch" placeholder="Search students, staff…" oninput="onGlobalSearch(this.value)">
+        <input id="globalSearch" placeholder="Search students, staff…" oninput="onGlobalSearch(this.value)" onkeydown="if(event.key==='Escape'){hideGlobalSearch();this.blur();}">
+        <div id="globalSearchResults" class="search-results hidden"></div>
       </div>
       <div class="bell" id="notifBell" onclick="showNotifications()" title="Notifications" role="button" aria-label="Notifications"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M18 8a6 6 0 0 0-12 0c0 7-3 9-3 9h18s-3-2-3-9"/><path d="M13.73 21a2 2 0 0 1-3.46 0"/></svg><span class="dot" id="notifDot"></span></div>
       <button class="btn btn-ghost btn-sm hidden" id="urduToggleBtn" onclick="toggleParentUrdu()" title="Switch parent views between English and Urdu">اردو</button>
@@ -438,6 +457,10 @@ tbody tr:hover{background:#FBF8EF;}
 <div class="overlay" id="overlay">
   <div class="modal" id="modalBox"></div>
 </div>
+
+<!-- ================= PUBLIC ADMISSION FORM (v2.2, no login) ================= -->
+<div id="public-screen" class="hidden"></div>
+
 <div id="toast"><span class="dotok"></span><span id="toastMsg"></span></div>
 
 <script>
@@ -709,7 +732,11 @@ const DB = {
   materialCharges:[
     {id:1,studentId:1,item:'Books & Uniform Set',amount:4500,date:'2026-02-05',method:'Cash'},
     {id:2,studentId:2,item:'Stationery Kit',amount:1200,date:'2026-03-10',method:'JazzCash'}
-  ]
+  ],
+  // v2.2 Trash (demo mode only): rows deleted locally, kept here so they can
+  // be restored from Settings → Trash & Activity. Cloud mode reads the trash
+  // from the backend instead (?deleted=true). Persisted via saveDB/loadDB.
+  trash:[]
 };
 
 let currentView = 'dashboard';
@@ -851,6 +878,17 @@ async function apiRemove(collection, id){
   if(cloudMode){
     try{ await apiFetch('/'+collection+'/'+id, { method:'DELETE' }); return true; }
     catch(e){ toast('⚠️ Cloud delete failed — nothing was deleted: '+e.message); return false; }
+  }
+  // Demo mode (v2.2): move the row into the local trash instead of dropping
+  // it, so it can be restored from Settings → Trash & Activity. The caller
+  // still removes it from the live list, exactly as before.
+  if(!Array.isArray(DB.trash)) DB.trash = [];
+  const key = dbKeyForCollection(collection);
+  const arr = Array.isArray(DB[key]) ? DB[key] : null;
+  const row = arr ? arr.find(r=>String(r.id)===String(id)) : null;
+  if(row && !DB.trash.some(t=>t.collection===String(collection).toLowerCase() && String(t.row.id)===String(id))){
+    DB.trash.push({ collection: String(collection).toLowerCase(), row: JSON.parse(JSON.stringify(row)), deletedAt: new Date().toISOString() });
+    saveDB();
   }
   return true;
 }
@@ -1043,7 +1081,7 @@ async function cloudSignup(){
     authToken = data.token;
     if(localFallback){ localStorage.setItem('erp_api_base', API_BASE); localStorage.setItem('erp_token', authToken); }
     cloudMode = true;
-    DB.user = { name: data.user.name, role: data.user.role, linkedStudentId: data.user.linkedStudentId || null, assignedClass: data.user.assignedClass || null };
+    DB.user = { name: data.user.name, role: data.user.role, schoolId: data.user.schoolId, linkedStudentId: data.user.linkedStudentId || null, assignedClass: data.user.assignedClass || null };
     await enterApp(true);
   }catch(e){
     status.textContent = 'Error: ' + e.message; status.style.color = 'var(--danger)';
@@ -1063,7 +1101,7 @@ async function cloudLogin(){
     authToken = data.token;
     if(localFallback){ localStorage.setItem('erp_api_base', API_BASE); localStorage.setItem('erp_token', authToken); }
     cloudMode = true;
-    DB.user = { name: data.user.name, role: data.user.role, linkedStudentId: data.user.linkedStudentId || null, assignedClass: data.user.assignedClass || null };
+    DB.user = { name: data.user.name, role: data.user.role, schoolId: data.user.schoolId, linkedStudentId: data.user.linkedStudentId || null, assignedClass: data.user.assignedClass || null };
     await enterApp(true);
   }catch(e){
     status.textContent = 'Error: ' + e.message; status.style.color = 'var(--danger)';
@@ -1099,7 +1137,33 @@ function exportBackup(){
   a.href = URL.createObjectURL(blob);
   a.download = (DB.settings.schoolName||'school').replace(/\s+/g,'-').toLowerCase()+'-backup.json';
   a.click();
+  try{ localStorage.setItem('erp_last_backup', String(Date.now())); }catch(e){}
   toast('Backup downloaded ✓');
+}
+/* ---------- BACKUP REMINDER (v2.2) ----------
+   exportBackup records when a backup was last downloaded; the dashboard
+   shows an amber banner when that was more than 7 days ago (or never).
+   Applies in cloud and demo mode; dismissing hides it for the session. */
+function backupAgeDays(){
+  try{
+    const raw = localStorage.getItem('erp_last_backup');
+    if(!raw) return null;
+    const t = Number(raw);
+    if(!t || isNaN(t)) return null;
+    return Math.floor((Date.now()-t)/86400000);
+  }catch(e){ return null; }
+}
+function backupReminderHTML(){
+  try{ if(sessionStorage.getItem('erp_backup_banner_dismissed')==='1') return ''; }catch(e){}
+  const age = backupAgeDays();
+  if(age!==null && age<7) return '';
+  const label = age===null ? 'No backup downloaded yet' : 'No backup downloaded in the last 7 days';
+  return `<div id="backupReminderBanner" style="display:flex;align-items:center;gap:12px;flex-wrap:wrap;background:#FBF1DE;border:1px solid #E8D9A8;border-radius:10px;padding:12px 16px;margin-bottom:16px;font-size:13px;color:#7A5A12;"><span style="flex:1;">⚠️ <b>${label}</b> — download a backup to keep your school data safe.</span><button class="btn btn-gold btn-sm" onclick="exportBackup();dismissBackupBanner();">Download backup</button><button class="btn btn-ghost btn-sm" onclick="dismissBackupBanner()">Dismiss</button></div>`;
+}
+function dismissBackupBanner(){
+  try{ sessionStorage.setItem('erp_backup_banner_dismissed','1'); }catch(e){}
+  const b = document.getElementById('backupReminderBanner');
+  if(b) b.remove();
 }
 function importBackup(evt){
   const file = evt.target.files[0];
@@ -1459,6 +1523,7 @@ RENDER.dashboard = function(){
   content().innerHTML = `
   <div class="section-title">Welcome back, ${escapeHtml(DB.user.name.split(' ')[0])}</div>
   <div class="section-sub">Here's what's happening across ${escapeHtml(DB.settings.schoolName)} today, ${new Date().toLocaleDateString('en-GB',{day:'numeric',month:'long',year:'numeric'})}.</div>
+  ${backupReminderHTML()}
 
   <div class="grid g4" style="margin-bottom:16px;">
     <div class="card accent"><h3>Active Students</h3><div class="stat-num tabular">${totalStudents}</div><div class="stat-sub">${joinedThisMonth>0 ? '+'+joinedThisMonth+' joined this month' : 'No new admissions this month'}</div></div>
@@ -1664,6 +1729,7 @@ function openAddStudent(prefill, editId){
       </div>
       <div class="field"><label>Mother's Number (optional)</label><input id="nsMotherPhone" placeholder="03XX-XXXXXXX" value="${prefill?escapeHtml(prefill.motherPhone||''):''}"></div>
       <div class="field"><label>Address</label><textarea rows="2" id="nsAddr" placeholder="Street, city">${prefill?escapeHtml(prefill.address||''):''}</textarea></div>
+      <div class="field"><label>Transport Route</label><select id="nsTransport"><option value="">No transport</option>${DB.transport.map(t=>`<option value="${escapeHtml(t.id)}" ${prefill&&String(prefill.transportRoute)===String(t.id)?'selected':''}>${escapeHtml(t.route)} — ${escapeHtml(t.vehicle)}</option>`).join('')}</select></div>
     </div>
     <div class="modal-foot"><button class="btn btn-ghost" onclick="closeModal()">Cancel</button><button class="btn btn-primary" style="width:auto;" onclick="saveStudent()">${isEdit?'Save Changes':'Save Student'}</button></div>
   `);
@@ -1715,7 +1781,8 @@ async function saveStudent(){
     monthlyFee,
     concession: Number(document.getElementById('nsConcession').value) || 0,
     siblingDiscount: Number(document.getElementById('nsSibling').value) || 0,
-    joinDate: document.getElementById('nsJoinDate').value || new Date().toISOString().slice(0,10)
+    joinDate: document.getElementById('nsJoinDate').value || new Date().toISOString().slice(0,10),
+    transportRoute: document.getElementById('nsTransport') ? (document.getElementById('nsTransport').value || null) : null
   };
   // --- EDIT path: keep id, roll and fee history linked (same studentId) ---
   if(editingStudentId){
@@ -1760,7 +1827,7 @@ async function saveStudent(){
   toast('Student added successfully ✓');
 }
 async function deleteStudent(id){
-  if(!confirm('Delete this student? This cannot be undone. Their fee history stays linked to the deleted record id.')) return;
+  if(!confirm('Delete this student? You can restore them later from Trash in Settings. Their fee history stays linked to the deleted record id.')) return;
   const ok = await apiRemove('students', id);
   if(!ok) return; // cloud delete failed — record stays (P1-10)
   DB.students = DB.students.filter(s=>String(s.id)!==String(id));
@@ -1806,7 +1873,7 @@ async function promoteClass(){
 /* ---------------- START EMPTY + SETUP WIZARD (P0-8) ---------------- */
 function startEmptySchool(){
   const keepName = DB.settings.schoolName;
-  ['students','staff','fees','expenses','attendance','homework','notices','events','complaints','admissions','library','transport','exams','registrations','materialCharges','timetables','results','payruns','bookloans','staffAttendance','feeStructure'].forEach(k=>{ DB[k] = []; });
+  ['students','staff','fees','expenses','attendance','homework','notices','events','complaints','admissions','library','transport','exams','registrations','materialCharges','timetables','results','payruns','bookloans','staffAttendance','feeStructure','trash'].forEach(k=>{ DB[k] = []; });
   DB.classes = ['Nursery','1','2','3','4','5','6','7','8','9','10'];
   DB.sections = ['A','B','C'];
   DB.academicYear = '2026-27';
@@ -2116,13 +2183,59 @@ function renderStudentQR(s){
   try{ new QRCode(holder, { text: data, width: 120, height: 120, colorDark:'#13233F', colorLight:'#ffffff' }); }
   catch(e){ holder.innerHTML = '<span style="font-size:11px;color:var(--slate-soft);">QR code unavailable offline</span>'; }
 }
+let lastGlobalSearchQuery = '';
 function onGlobalSearch(v){
+  lastGlobalSearchQuery = v;
   if(currentView==='students'){
     const stuFilter = document.getElementById('stuFilter');
     if(stuFilter) stuFilter.value = v;
     renderStudentRows(v);
   }
+  const box = document.getElementById('globalSearchResults');
+  if(!box) return;
+  const q = (v||'').trim().toLowerCase();
+  if(!q){ hideGlobalSearch(); return; }
+  // Parents only ever see their own linked child; staff results only for
+  // roles that can open the Staff page (Admin / Accountant).
+  const studentPool = DB.user.role==='Parent'
+    ? DB.students.filter(s=>String(s.id)===String(DB.user.linkedStudentId))
+    : DB.students;
+  const students = studentPool.filter(s=>String(s.name||'').toLowerCase().includes(q) || String(s.roll||'').toLowerCase().includes(q)).slice(0,5);
+  const canSeeStaff = ['Admin','Accountant'].includes(DB.user.role);
+  const staff = canSeeStaff ? (DB.staff||[]).filter(s=>String(s.name||'').toLowerCase().includes(q) || String(s.role||'').toLowerCase().includes(q)).slice(0,5) : [];
+  if(!students.length && !staff.length){
+    box.innerHTML = `<div class="sr-item" style="cursor:default;color:var(--slate-soft);">No matches for &ldquo;${escapeHtml(v.trim())}&rdquo;</div>`;
+  } else {
+    box.innerHTML =
+      students.map(s=>`<div class="sr-item" onclick="pickSearchStudent()"><span class="sr-tag">Student</span><span style="flex:1;">${escapeHtml(s.name)}</span><span style="color:var(--slate-soft);font-size:12px;">Roll ${escapeHtml(s.roll||'—')} · Class ${escapeHtml(s.cls)}-${escapeHtml(s.sec)}</span></div>`).join('') +
+      staff.map(s=>`<div class="sr-item" onclick="pickSearchStaff()"><span class="sr-tag">Staff</span><span style="flex:1;">${escapeHtml(s.name)}</span><span style="color:var(--slate-soft);font-size:12px;">${escapeHtml(s.role)}</span></div>`).join('');
+  }
+  box.classList.remove('hidden');
 }
+function hideGlobalSearch(){
+  const box = document.getElementById('globalSearchResults');
+  if(box){ box.innerHTML=''; box.classList.add('hidden'); }
+}
+function pickSearchStudent(){
+  const q = lastGlobalSearchQuery;
+  hideGlobalSearch();
+  navigate('students');
+  const gs = document.getElementById('globalSearch');
+  if(gs) gs.value = '';
+  const stuFilter = document.getElementById('stuFilter');
+  if(stuFilter) stuFilter.value = q;
+  renderStudentRows(q);
+}
+function pickSearchStaff(){
+  hideGlobalSearch();
+  const gs = document.getElementById('globalSearch');
+  if(gs) gs.value = '';
+  navigate('staff');
+}
+document.addEventListener('click', function(e){
+  const wrap = document.querySelector('.topbar .search');
+  if(wrap && !wrap.contains(e.target)) hideGlobalSearch();
+});
 
 /* ---------------- ADMISSIONS ---------------- */
 RENDER.admissions = function(){
@@ -2130,7 +2243,8 @@ RENDER.admissions = function(){
   content().innerHTML = `
   <div class="section-title">Admissions Pipeline</div>
   <div class="section-sub">Track prospective students from first inquiry to enrollment — CRM style.</div>
-  <div class="toolbar"><div class="spacer"></div><button class="btn btn-gold" onclick="openAddAdmission()">${icon('plus')} New Inquiry</button></div>
+  <div class="toolbar"><button class="btn btn-ghost btn-sm" onclick="copyAdmissionLink()">Copy admission link</button><div class="spacer"></div><button class="btn btn-gold" onclick="openAddAdmission()">${icon('plus')} New Inquiry</button></div>
+  ${admissionLink() ? `<div style="font-size:12px;color:var(--slate-soft);margin:2px 0 10px;">Online admission form: <span id="admissionLinkText" style="word-break:break-all;">${escapeHtml(admissionLink())}</span></div>` : ''}
   <div class="kanban">
     ${stages.map(stage=>`
       <div class="kcol">
@@ -2384,7 +2498,7 @@ RENDER.exams = function(){
   content().innerHTML = `
   <div class="section-title">Exams & Results</div>
   <div class="section-sub">Create exams, and build printable, WhatsApp-ready result cards for any student. Marks you save are stored and appear on the class result sheet with positions. Grade scale: <b>${DB.settings.gradeScale==='board'?'Board / BISE (A+ ≥ 80)':'School (A+ ≥ 90)'}</b> — change it in Settings.</div>
-  <div class="toolbar"><div class="spacer"></div><button class="btn btn-gold" onclick="openAddExam()">${icon('plus')} Schedule Exam</button></div>
+  <div class="toolbar"><div class="spacer"></div><button class="btn btn-ghost" onclick="printDatesheet()">${icon('print')} Print Datesheet</button><button class="btn btn-gold" onclick="openAddExam()">${icon('plus')} Schedule Exam</button></div>
   ${sheetExamNames.length ? `
   <div class="card" style="margin-bottom:16px;">
     <div class="card-head"><div><h2>Class Result Sheet</h2><div class="sub">Pick any class and exam to see ranked positions — works for scheduled exams and for marks saved from the result card builder.</div></div></div>
@@ -2414,6 +2528,20 @@ RENDER.exams = function(){
   `;
   renderResultBuilder();
 };
+
+// Printable exam datesheet (v2.2): all scheduled exams, sorted by date,
+// on the school letterhead. Reuses feeDocHeadHTML + genericPrint.
+function printDatesheet(){
+  const exams = (DB.exams||[]).slice().sort((a,b)=>String(a.date||'')<String(b.date||'')?-1:String(a.date||'')>String(b.date||'')?1:0);
+  const body = exams.length ? `<table style="width:100%;border-collapse:collapse;font-size:13px;margin-bottom:18px;">
+    <thead><tr style="background:#f4f1e8;"><th style="border:1px solid #ddd;padding:8px 10px;text-align:left;">Date</th><th style="border:1px solid #ddd;padding:8px 10px;text-align:left;">Class</th><th style="border:1px solid #ddd;padding:8px 10px;text-align:left;">Exam</th></tr></thead>
+    <tbody>${exams.map(e=>`<tr><td style="border:1px solid #ddd;padding:7px 10px;">${escapeHtml(friendlyDate(e.date))}</td><td style="border:1px solid #ddd;padding:7px 10px;">Class ${escapeHtml(e.cls)}</td><td style="border:1px solid #ddd;padding:7px 10px;font-weight:700;">${escapeHtml(e.name)}</td></tr>`).join('')}</tbody></table>`
+  : `<div style="font-size:14px;color:#555;text-align:center;padding:30px 0;">No exams scheduled yet — click "Schedule Exam" to add one.</div>`;
+  const html = `<div style="padding:34px;font-family:Arial,sans-serif;color:#222;background:#fff;">${feeDocHeadHTML('Exam Datesheet')}${body}
+    <div style="text-align:center;margin-top:26px;font-size:10.5px;color:#aaa;">${escapeHtml(DB.settings.schoolName)} · ${escapeHtml(DB.settings.contact||'')}</div></div>`;
+  genericPrint(html, 'Exam Datesheet');
+  toast('Datesheet ready to print ✓');
+}
 
 // Parent view: only their own linked child's result card. No student
 // dropdown (there is only one possible child), no class result sheet, no
@@ -3720,7 +3848,7 @@ function generatePayslip(id, month){
   const html = buildSimpleLetterheadHTML('Salary Slip', s.name, meta, body);
   genericDownloadPDF(html, 'payslip-'+s.name.replace(/\s+/g,'-')+'-'+monthName.replace(/\s+/g,'-')+'.pdf');
 }
-async function deleteStaff(id){ if(!confirm('Delete this staff member? This cannot be undone.')) return; const ok = await apiRemove('staff', id); if(!ok) return; DB.staff = DB.staff.filter(s=>String(s.id)!==String(id)); RENDER.staff(); saveDB(); toast('Staff record removed'); }
+async function deleteStaff(id){ if(!confirm('Delete this staff member? You can restore them later from Trash in Settings.')) return; const ok = await apiRemove('staff', id); if(!ok) return; DB.staff = DB.staff.filter(s=>String(s.id)!==String(id)); RENDER.staff(); saveDB(); toast('Staff record removed'); }
 let sfPhotoData = null;
 let editingStaffId = null;
 function openEditStaff(id){
@@ -3920,7 +4048,12 @@ RENDER.transport = function(){
   <div class="section-sub">Routes, vehicles and driver assignments.</div>
   <div class="toolbar"><div class="spacer"></div><button class="btn btn-gold" onclick="openAddRoute()">${icon('plus')} Add Route</button></div>
   <div class="grid g2">
-    ${DB.transport.map(t=>`
+    ${DB.transport.map(t=>{
+      // Occupancy is counted from students actually assigned to this route
+      // (student.transportRoute), never from a manually typed number.
+      const assigned = DB.students.filter(s=>String(s.transportRoute)===String(t.id));
+      const used = assigned.length;
+      return `
       <div class="card accent">
         <div style="display:flex;justify-content:space-between;align-items:flex-start;">
           <h3>${escapeHtml(t.vehicle)}</h3>
@@ -3929,11 +4062,12 @@ RENDER.transport = function(){
         <div style="font-family:'Fraunces';font-size:17px;font-weight:600;color:var(--ink);margin:4px 0;">${escapeHtml(t.route)}</div>
         <div class="stat-sub">Driver: ${escapeHtml(t.driver)}</div>
         <div style="margin-top:12px;">
-          <div style="display:flex;justify-content:space-between;font-size:12px;color:var(--slate-soft);margin-bottom:4px;"><span>Occupancy</span><span class="tabular">${t.used}/${t.capacity}</span></div>
-          <div style="height:8px;background:#EDE6D2;border-radius:99px;overflow:hidden;"><div style="height:100%;width:${t.capacity?Math.min(100,(t.used/t.capacity*100)):0}%;background:var(--gold);"></div></div>
+          <div style="display:flex;justify-content:space-between;font-size:12px;color:var(--slate-soft);margin-bottom:4px;"><span>Occupancy</span><span class="tabular">${used}/${t.capacity}</span></div>
+          <div style="height:8px;background:#EDE6D2;border-radius:99px;overflow:hidden;"><div style="height:100%;width:${t.capacity?Math.min(100,(used/t.capacity*100)):0}%;background:var(--gold);"></div></div>
         </div>
-      </div>
-    `).join('') || `<div style="color:var(--slate-soft);padding:20px 4px;">No transport routes added yet — click "Add Route" to set up your first van/bus route.</div>`}
+        ${assigned.length ? `<div style="margin-top:12px;font-size:12.5px;color:var(--slate-soft);line-height:1.7;"><b style="color:var(--ink);">Students on this route (${used}):</b> ${assigned.slice(0,5).map(s=>escapeHtml(s.name)).join(', ')}${assigned.length>5 ? ' and '+(assigned.length-5)+' more' : ''}</div>` : `<div style="margin-top:12px;font-size:12.5px;color:var(--slate-soft);">No students assigned to this route yet — set a route on a student's profile.</div>`}
+      </div>`;
+    }).join('') || `<div style="color:var(--slate-soft);padding:20px 4px;">No transport routes added yet — click "Add Route" to set up your first van/bus route.</div>`}
   </div>
   `;
 };
@@ -3946,10 +4080,8 @@ function openAddRoute(){
         <div class="field"><label>Vehicle</label><input id="trVehicle" placeholder="e.g. Van — LES-4432"></div>
         <div class="field"><label>Driver Name</label><input id="trDriver" placeholder="e.g. Ghulam Rasool"></div>
       </div>
-      <div class="grid g2">
-        <div class="field"><label>Total Capacity</label><input type="number" id="trCapacity" placeholder="24"></div>
-        <div class="field"><label>Students Currently Using</label><input type="number" id="trUsed" placeholder="0" value="0"></div>
-      </div>
+      <div class="field"><label>Total Capacity</label><input type="number" id="trCapacity" placeholder="24"></div>
+      <div style="font-size:12px;color:var(--slate-soft);line-height:1.6;">Occupancy is counted automatically from the students assigned to this route on their profiles.</div>
     </div>
     <div class="modal-foot"><button class="btn btn-ghost" onclick="closeModal()">Cancel</button><button class="btn btn-primary" style="width:auto;" onclick="saveRoute()">Save Route</button></div>
   `);
@@ -3961,8 +4093,7 @@ async function saveRoute(){
   const payload = {
     route, vehicle,
     driver: document.getElementById('trDriver').value||'-',
-    capacity: Number(document.getElementById('trCapacity').value)||0,
-    used: Number(document.getElementById('trUsed').value)||0
+    capacity: Number(document.getElementById('trCapacity').value)||0
   };
   const row = await apiCreate('transport', payload);
   if(!row) return;
@@ -3971,8 +4102,16 @@ async function saveRoute(){
 }
 async function deleteRoute(id){
   if(!confirm('Delete this transport route?')) return;
-  await apiRemove('transport', id);
+  const removed = await apiRemove('transport', id);
+  if(!removed) return; // cloud delete failed — route (and assignments) stay
   DB.transport = DB.transport.filter(t=>String(t.id)!==String(id));
+  // Clear the route from any students assigned to it, via the normal update
+  // path, so no student is left pointing at a deleted route.
+  const affected = DB.students.filter(s=>String(s.transportRoute)===String(id));
+  for(const s of affected){
+    const ok = await apiUpdate('students', s.id, {transportRoute: null});
+    if(ok) s.transportRoute = null;
+  }
   RENDER.transport(); if(!cloudMode) saveDB(); toast('Route removed');
 }
 
@@ -4647,6 +4786,40 @@ function exportCSV(rows, filename){
 }
 
 /* ---------------- SETTINGS ---------------- */
+/* ---------- TERMS & PRIVACY (v2.2) ----------
+   Full Terms of Service + Privacy Policy shown in Settings and printable.
+   Generic and factual: no invented accreditation, prices or guarantees.
+   Uses literal colours (not CSS variables) so the printed copy — opened in
+   a bare window by genericPrint — looks the same as the on-screen card. */
+function termsPrivacyBodyHTML(){
+  const name = escapeHtml(DB.settings.schoolName);
+  return `<div style="font-size:13.5px;color:#333;line-height:1.8;">
+    <p style="margin-top:0;">These terms apply to the use of the Minhas Academy ERP school management software by <b>${name}</b> ("the school"). By using the system, the school agrees to the terms below.</p>
+    <h3 style="font-size:14px;color:#13233F;margin:18px 0 6px;">Terms of Service</h3>
+    <p><b>1. What the software does.</b> The software helps the school keep student, staff, fee, exam, attendance, homework, library and transport records in one place, and to print documents such as fee receipts, challans, result cards and ID cards.</p>
+    <p><b>2. The school's data belongs to the school.</b> Every record entered into the system — student and staff details, fees, marks, attendance and notices — belongs to the school, not to the software provider. The school may export a full backup of its data at any time from Settings.</p>
+    <p><b>3. Accounts and logins.</b> The school is responsible for who holds a login, for keeping passwords private, and for removing logins when a staff member leaves. Accounts must not be shared between people.</p>
+    <p><b>4. Fees and payments.</b> Fees and payments are recorded manually by the school's staff. The software takes no online payments and holds no bank, wallet or card details for fee collection. Any payment details printed on a challan are the ones the school itself entered in Settings.</p>
+    <p><b>5. Availability.</b> The service is provided on a best-effort basis, including on free hosting tiers, and may occasionally be unavailable for maintenance or for reasons outside the provider's control. The school should download regular backups so its records are never held in only one place.</p>
+    <p><b>6. Fair use.</b> The software must only be used for the school's own lawful administration. It must not be used to store or share unlawful material, or to misrepresent the school, its staff or its students.</p>
+    <p><b>7. Changes.</b> These terms may be updated from time to time; the current version is always the one shown here in Settings.</p>
+    <h3 style="font-size:14px;color:#13233F;margin:18px 0 6px;">Privacy Policy</h3>
+    <p><b>1. What data is stored.</b> The system stores the records the school enters: student records (name, class, roll number, photo, guardian name, phone numbers and address), staff records (name, role, subject, phone and salary), and fee, exam, attendance, homework, library, transport and notice records.</p>
+    <p><b>2. Where data lives.</b> In cloud mode the data lives in the school's own database, visible only to accounts the school creates. In demo mode the data lives only in that browser and is not sent anywhere. The school's data is never sold.</p>
+    <p><b>3. Who can see it.</b> Access is by role: Admin, Teacher, Parent and Accountant accounts each see only the sections their role allows, and a parent account sees only its own linked child's records.</p>
+    <p><b>4. Sharing.</b> The app never shares the school's data with any third party. WhatsApp messages are only opened at the user's tap, with the message text visible before sending. Student photos and addresses are never sent to any third party by this app.</p>
+    <p><b>5. Parent consent.</b> The school is responsible for keeping parent or guardian consent on file for storing children's personal data, including photos, and for telling parents what the system stores and why.</p>
+    <p><b>6. Keeping data and deleting it.</b> The school decides how long records are kept. Records can be deleted from inside the system, and the school can request a full export of its data at any time. Deleted records are removed from the live system.</p>
+    <p><b>7. Questions.</b> For any question about these terms or about the school's data, contact the school office${DB.settings.contact ? ' on '+escapeHtml(DB.settings.contact) : ''}.</p>
+  </div>`;
+}
+function printTermsPrivacy(){
+  const html = `<div style="padding:34px;font-family:Arial,sans-serif;color:#222;background:#fff;">${feeDocHeadHTML('Terms & Privacy')}${termsPrivacyBodyHTML()}
+    <div style="text-align:center;margin-top:26px;font-size:10.5px;color:#aaa;">${escapeHtml(DB.settings.schoolName)} · ${escapeHtml(DB.settings.contact||'')}</div></div>`;
+  genericPrint(html, 'Terms & Privacy — '+DB.settings.schoolName);
+  toast('Terms & Privacy ready to print ✓');
+}
+
 RENDER.settings = function(){
   const s = DB.settings;
   content().innerHTML = `
@@ -4683,6 +4856,18 @@ RENDER.settings = function(){
     <div id="teamAccountStatus" style="font-size:12.5px;color:var(--slate-soft);margin-top:6px;"></div>
   </div>
   ` : ''}
+
+  <div class="card" style="margin-bottom:16px;">
+    <div class="card-head">
+      <div><h2>Trash &amp; Activity</h2><div class="sub">Deleted records wait here until you restore them or delete them forever. The activity log shows who changed what, newest first.</div></div>
+      <button class="btn btn-ghost btn-sm" onclick="loadTrashAndActivity()">Refresh</button>
+    </div>
+    <div id="trashList" style="margin-top:6px;"><div style="font-size:12.5px;color:var(--slate-soft);">Loading trash…</div></div>
+    <div style="margin-top:18px;padding-top:14px;border-top:1px solid var(--line);">
+      <b style="font-size:13px;color:var(--ink);">Activity Log</b>
+      <div id="activityLog" style="margin-top:8px;"><div style="font-size:12.5px;color:var(--slate-soft);">Loading activity…</div></div>
+    </div>
+  </div>
 
   <div class="grid g2">
     <div class="card">
@@ -4775,17 +4960,208 @@ RENDER.settings = function(){
         <button class="btn btn-danger btn-sm" onclick="if(confirm('Start completely empty? ALL students, fees, attendance and records will be deleted. This cannot be undone.')) startEmptySchool();">Start Empty — Clear Everything</button>
       </div>
       <div style="margin-top:18px;padding-top:14px;border-top:1px solid var(--line);font-size:12px;color:var(--slate-soft);line-height:1.7;">
-        <b style="color:var(--ink);">Privacy &amp; data note.</b> This system stores children's personal data (names, photos, phone numbers, addresses). The school is responsible for keeping parent consent on file, for who can log in, and for not sharing student data outside the school. In Demo Mode data lives only in this browser; in Cloud Mode it lives in the school's own database and is visible only to accounts the school creates. Student photos and addresses are never sent to any third party by this app — WhatsApp messages are only opened at your tap, with the message text you can see. For a full Terms of Service / Privacy Policy document, ask the software provider before enrolling real students.
+        <b style="color:var(--ink);">Privacy &amp; data note.</b> This system stores children's personal data (names, photos, phone numbers, addresses). The school is responsible for keeping parent consent on file, for who can log in, and for not sharing student data outside the school. In Demo Mode data lives only in this browser; in Cloud Mode it lives in the school's own database and is visible only to accounts the school creates. Student photos and addresses are never sent to any third party by this app — WhatsApp messages are only opened at your tap, with the message text you can see. The full Terms of Service / Privacy Policy is in the Terms &amp; Privacy card below.
       </div>
+    </div>
+
+    <div class="card" style="grid-column:span 2;">
+      <div class="card-head"><div><h2>Terms &amp; Privacy</h2><div class="sub">The terms of service and privacy policy for ${escapeHtml(s.schoolName)} — print a copy for your records or for parents who ask.</div></div><button class="btn btn-ghost btn-sm" onclick="printTermsPrivacy()">${icon('print')} Print</button></div>
+      ${termsPrivacyBodyHTML()}
     </div>
   </div>
   `;
+  loadTrashAndActivity(); // fills the Trash & Activity card above (Admin only)
 };
 let tempPrimary = DB.settings.primary, tempGold = DB.settings.gold;
 function pickColor(which,val){
   if(which==='primary') tempPrimary = val; else tempGold = val;
   RENDER.settings();
   if(which==='primary') tempPrimary = val; else tempGold = val;
+}
+
+/* ---------- TRASH & ACTIVITY (v2.2, Settings → Admin only) ---------- */
+// Collections shown in the Trash, by API endpoint name. The DB array key
+// differs only for materialcharges (DB.materialCharges).
+const TRASH_COLLECTIONS = [
+  { endpoint:'students', label:'Students' },
+  { endpoint:'fees', label:'Fees' },
+  { endpoint:'admissions', label:'Admissions' },
+  { endpoint:'staff', label:'Staff' },
+  { endpoint:'exams', label:'Exams' },
+  { endpoint:'results', label:'Results' },
+  { endpoint:'homework', label:'Homework' },
+  { endpoint:'notices', label:'Notices' },
+  { endpoint:'events', label:'Events' },
+  { endpoint:'library', label:'Library' },
+  { endpoint:'transport', label:'Transport' },
+  { endpoint:'payruns', label:'Payruns' },
+  { endpoint:'bookloans', label:'Book Loans' },
+  { endpoint:'expenses', label:'Expenses' },
+  { endpoint:'registrations', label:'Registration Fees' },
+  { endpoint:'materialcharges', label:'Material Charges' },
+  { endpoint:'complaints', label:'Complaints' },
+  { endpoint:'timetables', label:'Timetables' },
+];
+function dbKeyForCollection(c){ return c === 'materialcharges' ? 'materialCharges' : c; }
+function studentNameById(id){
+  const s = (DB.students||[]).find(x=>String(x.id)===String(id));
+  return s ? s.name : null;
+}
+function staffNameById(id){
+  const s = (DB.staff||[]).find(x=>String(x.id)===String(id));
+  return s ? s.name : null;
+}
+function bookTitleById(id){
+  const b = (DB.library||[]).find(x=>String(x.id)===String(id));
+  return b ? b.title : null;
+}
+function fmtTrashDate(iso){
+  if(!iso) return '—';
+  const d = new Date(iso);
+  if(isNaN(d.getTime())) return String(iso);
+  return d.toLocaleDateString('en-GB',{day:'numeric',month:'short',year:'numeric'}) + ' ' + d.toLocaleTimeString('en-GB',{hour:'2-digit',minute:'2-digit'});
+}
+// Human label for a trashed row, built only from the record's own fields
+// (plus a name lookup for linked student/staff/book ids). All output is
+// escaped by the caller via escapeHtml().
+function trashLabel(collection, row){
+  const stuName = row.studentId ? (studentNameById(row.studentId) || 'Student #' + row.studentId) : null;
+  switch(collection){
+    case 'students': return (row.name||'—') + (row.roll ? ' (' + row.roll + ')' : '') + (row.cls ? ' · Class ' + row.cls : '');
+    case 'staff': return (row.name||'—') + (row.role ? ' · ' + row.role : '') + (row.subject && row.subject !== '—' ? ' · ' + row.subject : '');
+    case 'fees': return (stuName || 'Fee') + (row.month ? ' · ' + row.month : '') + (row.amount != null ? ' · ' + fmt(row.amount) : '');
+    case 'admissions': return (row.name||'—') + (row.cls ? ' · Class ' + row.cls : '') + (row.stage ? ' · ' + row.stage : '');
+    case 'exams': return (row.name||'—') + (row.cls ? ' · Class ' + row.cls : '') + (row.date ? ' · ' + row.date : '');
+    case 'results': return (stuName || 'Result') + (row.examName ? ' · ' + row.examName : '') + (row.subject ? ' · ' + row.subject : '') + (row.obtained != null ? ' · ' + row.obtained + '/' + (row.total ?? '—') : '');
+    case 'homework': return (row.title||'—') + (row.subject ? ' · ' + row.subject : '') + (row.cls ? ' · Class ' + row.cls : '');
+    case 'notices': return (row.title||'—') + (row.date ? ' · ' + row.date : '');
+    case 'events': return (row.title||'—') + (row.date ? ' · ' + row.date : '') + (row.type ? ' · ' + row.type : '');
+    case 'library': return (row.title||'—') + (row.author ? ' — ' + row.author : '');
+    case 'transport': return (row.route||'—') + (row.driver ? ' · ' + row.driver : '');
+    case 'payruns': return (row.staffId ? (staffNameById(row.staffId) || 'Staff #' + row.staffId) : 'Payrun') + (row.month ? ' · ' + row.month : '') + (row.net != null ? ' · ' + fmt(row.net) : '');
+    case 'bookloans': return (stuName || 'Loan') + (row.bookId ? ' · ' + (bookTitleById(row.bookId) || 'Book #' + row.bookId) : '') + (row.dueDate ? ' · due ' + row.dueDate : '');
+    case 'expenses': return (row.title||'—') + (row.amount != null ? ' · ' + fmt(row.amount) : '') + (row.date ? ' · ' + row.date : '');
+    case 'registrations': return (stuName || 'Registration') + (row.amount != null ? ' · ' + fmt(row.amount) : '') + (row.date ? ' · ' + row.date : '');
+    case 'materialcharges': return (stuName || 'Material charge') + (row.item ? ' · ' + row.item : '') + (row.amount != null ? ' · ' + fmt(row.amount) : '');
+    case 'complaints': return (row.subject||'—') + (row.from ? ' · ' + row.from : '');
+    case 'timetables': return 'Class ' + (row.cls || '—') + ' timetable';
+    default: return row.name || row.title || row.subject || ('Record ' + row.id);
+  }
+}
+// Loads the trash (cloud: GET ?deleted=true per collection; demo: DB.trash)
+// and the activity log (cloud only) into the Settings card. Called on every
+// RENDER.settings() and by the Refresh button.
+async function loadTrashAndActivity(){
+  const trashEl = document.getElementById('trashList');
+  const logEl = document.getElementById('activityLog');
+  if(!trashEl && !logEl) return; // user navigated away from Settings
+  if(trashEl){
+    try{
+      let groups = [];
+      if(cloudMode){
+        const results = await Promise.allSettled(TRASH_COLLECTIONS.map(c => apiFetch('/'+c.endpoint+'?deleted=true')));
+        results.forEach((r, i) => {
+          if(r.status === 'fulfilled' && Array.isArray(r.value) && r.value.length){
+            groups.push({ label: TRASH_COLLECTIONS[i].label, endpoint: TRASH_COLLECTIONS[i].endpoint, rows: r.value });
+          }
+        });
+      }else{
+        if(!Array.isArray(DB.trash)) DB.trash = [];
+        TRASH_COLLECTIONS.forEach(c => {
+          const rows = DB.trash.filter(t=>t.collection===c.endpoint).map(t=>({ ...t.row, deletedAt: t.deletedAt }));
+          if(rows.length) groups.push({ label: c.label, endpoint: c.endpoint, rows });
+        });
+      }
+      if(!groups.length){
+        trashEl.innerHTML = '<div style="font-size:13px;color:var(--slate-soft);">Trash is empty — nothing has been deleted.</div>';
+      }else{
+        trashEl.innerHTML = groups.map(g => `
+          <div style="margin-bottom:12px;">
+            <div style="font-size:12px;font-weight:800;letter-spacing:.4px;text-transform:uppercase;color:var(--slate-soft);margin-bottom:6px;">${escapeHtml(g.label)} (${g.rows.length})</div>
+            ${g.rows.map(row => `
+              <div style="display:flex;align-items:center;gap:10px;padding:8px 10px;border:1px solid var(--line);border-radius:8px;margin-bottom:6px;">
+                <div style="flex:1;min-width:0;">
+                  <div style="font-size:13.5px;font-weight:600;color:var(--ink);overflow:hidden;text-overflow:ellipsis;white-space:nowrap;">${escapeHtml(trashLabel(g.endpoint, row))}</div>
+                  <div style="font-size:11.5px;color:var(--slate-soft);">Deleted ${escapeHtml(fmtTrashDate(row.deletedAt))}</div>
+                </div>
+                <button class="btn btn-ghost btn-sm" onclick="trashRestore('${escapeHtml(g.endpoint)}','${escapeHtml(row.id)}')">Restore</button>
+                <button class="btn btn-danger btn-sm" onclick="trashPurge('${escapeHtml(g.endpoint)}','${escapeHtml(row.id)}')">Delete forever</button>
+              </div>`).join('')}
+          </div>`).join('');
+      }
+    }catch(e){
+      trashEl.innerHTML = '<div style="font-size:13px;color:var(--danger);">Could not load trash: ' + escapeHtml(e.message) + '</div>';
+    }
+  }
+  if(logEl){
+    if(!cloudMode){
+      logEl.innerHTML = '<div style="font-size:13px;color:var(--slate-soft);">Activity log is available in cloud mode — connect a backend to see who changed what.</div>';
+    }else{
+      try{
+        const rows = await apiFetch('/audit-logs?limit=200');
+        if(!Array.isArray(rows) || !rows.length){
+          logEl.innerHTML = '<div style="font-size:13px;color:var(--slate-soft);">No activity yet.</div>';
+        }else{
+          logEl.innerHTML = `
+          <div style="overflow-x:auto;">
+          <table style="width:100%;border-collapse:collapse;font-size:12.5px;">
+            <thead><tr style="text-align:left;color:var(--slate-soft);border-bottom:1px solid var(--line);">
+              <th style="padding:6px 8px;">Action</th><th style="padding:6px 8px;">Item</th><th style="padding:6px 8px;">By</th><th style="padding:6px 8px;">When</th>
+            </tr></thead>
+            <tbody>
+            ${rows.map(r => `<tr style="border-bottom:1px solid var(--line);">
+              <td style="padding:6px 8px;font-weight:700;">${escapeHtml(r.action || '')}</td>
+              <td style="padding:6px 8px;">${escapeHtml(r.collection || '—')}</td>
+              <td style="padding:6px 8px;">${escapeHtml(r.userName || 'System / public form')}</td>
+              <td style="padding:6px 8px;white-space:nowrap;">${escapeHtml(fmtTrashDate(r.createdAt))}</td>
+            </tr>`).join('')}
+            </tbody>
+          </table>
+          </div>`;
+        }
+      }catch(e){
+        logEl.innerHTML = '<div style="font-size:13px;color:var(--danger);">Could not load activity log: ' + escapeHtml(e.message) + '</div>';
+      }
+    }
+  }
+}
+async function trashRestore(collection, id){
+  if(!confirm('Restore this record? It will appear again in its section.')) return;
+  if(cloudMode){
+    let row = null;
+    try{ row = await apiFetch('/'+collection+'/'+id+'/restore', { method:'POST' }); }
+    catch(e){ toast('⚠️ Restore failed: ' + e.message); return; }
+    // Put the restored row back into the local list so it shows immediately
+    // without waiting for the next login.
+    if(row && row.id){
+      const key = dbKeyForCollection(collection);
+      if(Array.isArray(DB[key]) && !DB[key].some(r=>String(r.id)===String(row.id))) DB[key].push(row);
+    }
+  }else{
+    if(!Array.isArray(DB.trash)) DB.trash = [];
+    const i = DB.trash.findIndex(t=>t.collection===collection && String(t.row.id)===String(id));
+    if(i < 0){ toast('⚠️ That record is no longer in the trash.'); return; }
+    const entry = DB.trash.splice(i, 1)[0];
+    const key = dbKeyForCollection(collection);
+    if(!Array.isArray(DB[key])) DB[key] = [];
+    DB[key].push(entry.row);
+    saveDB();
+  }
+  toast('Record restored ✓');
+  loadTrashAndActivity();
+}
+async function trashPurge(collection, id){
+  if(!confirm('Delete this record FOREVER? This cannot be undone — the record will be permanently removed from the database.')) return;
+  if(cloudMode){
+    try{ await apiFetch('/'+collection+'/'+id+'/purge', { method:'POST' }); }
+    catch(e){ toast('⚠️ Delete failed: ' + e.message); return; }
+  }else{
+    if(!Array.isArray(DB.trash)) DB.trash = [];
+    DB.trash = DB.trash.filter(t=>!(t.collection===collection && String(t.row.id)===String(id)));
+    saveDB();
+  }
+  toast('Record permanently deleted');
+  loadTrashAndActivity();
 }
 function openAddTeamMember(){
   openModal(`
@@ -4992,19 +5368,201 @@ async function saveSettings(){
   }
 }
 
+/* ---------- PUBLIC ADMISSION FORM (v2.2, no login) ---------- */
+// Standalone branded form at ?apply=<schoolId>. Cloud-backed only: it talks
+// to the backend URL stored by the login screen (localStorage 'erp_api_base').
+// No token is ever sent — the public endpoints need none. If the backend is
+// unreachable, the error is shown plainly; nothing is faked or stored locally.
+let publicSchool = null; // {id,name,tagline,logoLetter,primaryColor,goldColor,classes[]} from GET /api/public/school/:id
+let publicApplyId = null;
+
+// Only a strict #rrggbb value from the server may reach a style attribute;
+// anything else falls back to the app's own navy/gold.
+function safeHexColor(value, fallback){
+  return (typeof value === 'string' && /^#[0-9a-fA-F]{6}$/.test(value.trim())) ? value.trim() : fallback;
+}
+function publicApiBase(){
+  return API_BASE.replace(/\/$/, '');
+}
+// Plain fetch without any auth header, with a friendly message for network
+// failures (fetch itself only throws TypeError — never a useful message).
+async function publicFetch(path, options){
+  let res;
+  try{
+    res = await fetch(publicApiBase() + path, options);
+  }catch(e){
+    throw new Error('Could not reach the school\u2019s backend. Please check your connection and try again.');
+  }
+  let data = {};
+  try{ data = await res.json(); }catch(e){}
+  if(!res.ok) throw new Error(data.error || ('Request failed ('+res.status+')'));
+  return data;
+}
+function publicShell(inner){
+  const s = publicSchool;
+  const primary = s ? safeHexColor(s.primaryColor, '#13233F') : '#13233F';
+  const gold = s ? safeHexColor(s.goldColor, '#C0973B') : '#C0973B';
+  const seal = s ? `<div class="pub-seal" style="background:radial-gradient(circle at 32% 28%, ${gold}, #9c7726);color:#13233F;">${escapeHtml(s.logoLetter || 'M')}</div>` : '';
+  const head = s ? `<h2>${escapeHtml(s.name)}</h2><div class="sub">${escapeHtml(s.tagline || 'Apply for admission')}</div>` : '';
+  return `<div class="pub-card" style="border-top:4px solid ${gold};">${seal}${head}${inner}</div>`;
+}
+function showPublicScreen(html){
+  const screen = document.getElementById('public-screen');
+  screen.classList.remove('hidden');
+  screen.innerHTML = html;
+}
+function initPublicApply(schoolId){
+  publicApplyId = schoolId;
+  document.getElementById('login-screen').style.display = 'none';
+  document.getElementById('app-screen').classList.remove('active');
+  document.title = 'Apply for Admission';
+  if(!API_BASE){
+    // No backend configured yet — ask for it first, same placeholder as the
+    // login screen, then remember it exactly like the login screen does.
+    showPublicScreen(`
+      <div class="pub-card">
+        <h2>Apply for Admission</h2>
+        <div class="sub">This school has not set up its backend on this device yet. Enter the school\u2019s backend URL once — it will be remembered for next time.</div>
+        <div class="field"><label>Backend URL</label><input id="pubApiUrl" placeholder="https://your-app.onrender.com/api"></div>
+        <div id="pubUrlError" class="pub-error hidden"></div>
+        <button class="btn btn-primary" onclick="savePublicBackendUrl()">Continue to Application</button>
+      </div>`);
+    return;
+  }
+  loadPublicSchool(schoolId);
+}
+function savePublicBackendUrl(){
+  const url = document.getElementById('pubApiUrl').value.trim();
+  const err = document.getElementById('pubUrlError');
+  if(!url){
+    err.textContent = 'Please enter the backend URL.';
+    err.classList.remove('hidden');
+    return;
+  }
+  API_BASE = url;
+  if(localFallback){ localStorage.setItem('erp_api_base', API_BASE); }
+  loadPublicSchool(publicApplyId);
+}
+async function loadPublicSchool(schoolId){
+  showPublicScreen(`<div class="pub-card"><h2>Loading…</h2><div class="sub">Fetching the school\u2019s admission form.</div></div>`);
+  try{
+    publicSchool = await publicFetch('/public/school/' + encodeURIComponent(schoolId));
+    document.title = 'Apply — ' + publicSchool.name;
+    renderPublicForm();
+  }catch(e){
+    showPublicScreen(publicShell(`
+      <h2>Could not load the admission form</h2>
+      <div class="sub">${escapeHtml(e.message || 'The school could not be found or the backend is unreachable.')}</div>
+      <button class="btn btn-ghost" onclick="loadPublicSchool(publicApplyId)">Try again</button>`));
+  }
+}
+function renderPublicForm(){
+  const s = publicSchool;
+  const primary = safeHexColor(s.primaryColor, '#13233F');
+  showPublicScreen(publicShell(`
+    <form onsubmit="submitPublicApply(event)">
+      <div class="field"><label>Student Name</label><input id="pubName" maxlength="100" required></div>
+      <div class="grid g2">
+        <div class="field"><label>Applying for Class</label><select id="pubClass">${s.classes.map(c=>`<option value="${escapeHtml(c)}">${escapeHtml(c)}</option>`).join('')}</select></div>
+        <div class="field"><label>Guardian Phone</label><input id="pubPhone" maxlength="20" required></div>
+      </div>
+      <div class="field"><label>Guardian Name</label><input id="pubGuardian" maxlength="200"></div>
+      <div class="field"><label>Previous School (optional)</label><input id="pubPrevSchool" maxlength="200"></div>
+      <div class="field"><label>Notes (optional)</label><textarea id="pubNotes" maxlength="200" rows="3"></textarea></div>
+      <div class="pub-honeypot" aria-hidden="true"><label>Website</label><input id="pubWebsite" name="website" tabindex="-1" autocomplete="off"></div>
+      <div id="pubFormError" class="pub-error hidden"></div>
+      <button class="btn btn-primary" id="pubSubmitBtn" type="submit" style="background:linear-gradient(180deg, ${primary}, ${primary});">Submit Application</button>
+    </form>
+    <div class="pub-foot">Your details go only to ${escapeHtml(s.name)} — they are never shared.</div>`));
+}
+async function submitPublicApply(evt){
+  evt.preventDefault();
+  const btn = document.getElementById('pubSubmitBtn');
+  const err = document.getElementById('pubFormError');
+  const name = document.getElementById('pubName').value.trim();
+  const phone = document.getElementById('pubPhone').value.trim();
+  if(!name || !phone){
+    err.textContent = 'Please fill in the student name and guardian phone.';
+    err.classList.remove('hidden');
+    return;
+  }
+  btn.disabled = true;
+  btn.textContent = 'Submitting…';
+  try{
+    await publicFetch('/public/apply', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        schoolId: publicSchool.id,
+        name,
+        cls: document.getElementById('pubClass').value,
+        phone,
+        guardianName: document.getElementById('pubGuardian').value.trim(),
+        previousSchool: document.getElementById('pubPrevSchool').value.trim(),
+        notes: document.getElementById('pubNotes').value.trim(),
+        website: document.getElementById('pubWebsite').value
+      })
+    });
+    const gold = safeHexColor(publicSchool.goldColor, '#C0973B');
+    showPublicScreen(publicShell(`
+      <div class="pub-done">
+        <div class="tick" style="background:${gold};">✓</div>
+        <h2>Application received</h2>
+        <div class="sub">Thank you — the school will contact you.</div>
+      </div>`));
+  }catch(e){
+    err.textContent = e.message || 'Could not submit your application. Please try again.';
+    err.classList.remove('hidden');
+    btn.disabled = false;
+    btn.textContent = 'Submit Application';
+  }
+}
+
+/* ---------- ADMISSION LINK (Admin, cloud mode) ---------- */
+function admissionLink(){
+  if(!cloudMode || !DB.user.schoolId) return '';
+  return location.origin + location.pathname + '?apply=' + encodeURIComponent(DB.user.schoolId);
+}
+async function copyAdmissionLink(){
+  const link = admissionLink();
+  if(!link){ toast('Connect a cloud backend first — the admission link needs a real school.'); return; }
+  try{
+    await navigator.clipboard.writeText(link);
+    toast('Admission link copied ✓');
+  }catch(e){
+    // Clipboard API unavailable (non-HTTPS / older browser) — select the
+    // printed link instead so the admin can copy it by hand.
+    const el = document.getElementById('admissionLinkText');
+    if(el){
+      const range = document.createRange();
+      range.selectNodeContents(el);
+      const sel = window.getSelection();
+      sel.removeAllRanges();
+      sel.addRange(range);
+    }
+    toast('Link selected — press Ctrl+C to copy');
+  }
+}
+
 /* ---------- INIT ---------- */
-applyBranding();
+// Public admission form (?apply=<schoolId>): standalone mode — no login, no
+// app nav, no saved-session restore. The login screen is hidden by
+// initPublicApply; everything else below is skipped for this mode.
+const applyParam = new URLSearchParams(location.search).get('apply');
+if(applyParam) initPublicApply(applyParam);
+if(!applyParam) applyBranding(); // public mode brands itself from the fetched school
 if(localFallback){
   const savedUrl = localStorage.getItem('erp_api_base');
   const urlInput = document.getElementById('apiUrlInput');
   if(savedUrl && urlInput) urlInput.value = savedUrl;
 }
 (async function resumeSession(){
+  if(applyParam) return; // public form mode — never auto-enter the app
   if(!authToken || !API_BASE) return; // no saved cloud session — show the login screen as normal
   try{
     const data = await apiFetch('/auth/me');
     cloudMode = true;
-    DB.user = { name: data.user.name, role: data.user.role, linkedStudentId: data.user.linkedStudentId || null, assignedClass: data.user.assignedClass || null };
+    DB.user = { name: data.user.name, role: data.user.role, schoolId: data.user.schoolId, linkedStudentId: data.user.linkedStudentId || null, assignedClass: data.user.assignedClass || null };
     const mapped = schoolToSettings(data.school);
     if(mapped) DB.settings = mapped;
     await enterApp(true);

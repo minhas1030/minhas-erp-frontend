@@ -2254,11 +2254,14 @@ async function saveStudent(){
     const matRow = await apiCreate('materialCharges', { studentId: row.id, item: materialItem, amount: materialAmount, date: new Date().toISOString().slice(0,10), method:'Cash' });
     if(matRow) DB.materialCharges.push(matRow);
   }
+  // v2.6 (Feature 2): mark the inquiry enrolled as well as Admitted, so
+  // the same inquiry can never be enrolled twice. This runs for both the
+  // Enroll button and the older move-to-Admitted flow — same event.
   if(pendingAdmissionId){
-    const ok = await apiUpdate('admissions', pendingAdmissionId, {stage:'Admitted'});
+    const ok = await apiUpdate('admissions', pendingAdmissionId, {stage:'Admitted', enrolledStudentId: row.id});
     if(ok){
       const adm = DB.admissions.find(x=>String(x.id)===String(pendingAdmissionId));
-      if(adm) adm.stage = 'Admitted';
+      if(adm){ adm.stage = 'Admitted'; adm.enrolledStudentId = row.id; }
     }
     pendingAdmissionId = null;
   }
@@ -2764,6 +2767,7 @@ RENDER.admissions = function(){
             <div style="margin-top:8px;display:flex;gap:6px;flex-wrap:wrap;">
               <button class="btn btn-ghost btn-sm" onclick="openEditAdmission('${a.id}')" style="padding:3px 8px;font-size:10.5px;">Edit</button>
               ${stages.filter(s=>s!==a.stage).map(s=>`<button class="btn btn-ghost btn-sm" onclick="moveAdmission('${a.id}','${s}')" style="padding:3px 8px;font-size:10.5px;">${s}</button>`).join('')}
+              ${a.stage==='Admitted' ? admissionEnrollAction(a) : ''}
             </div>
           </div>
         `).join('') || `<div style="font-size:12px;color:var(--slate-soft);text-align:center;padding:14px 0;">Empty</div>`}
@@ -2783,6 +2787,39 @@ async function moveAdmission(id,stage){
   await apiUpdate('admissions', a.id, {stage});
   toast('Moved to '+stage);
   RENDER.admissions(); if(!cloudMode) saveDB();
+}
+// v2.6 (Feature 2): one-click Enroll lives ONLY on Admitted inquiries —
+// Inquiry/Applied must move to Admitted first, so the pipeline stays
+// meaningful. An inquiry already linked to a student shows "Enrolled ✓"
+// with a link to that student instead of the button, so the same inquiry
+// can never be enrolled twice.
+function enrolledStudentFor(a){
+  if(!a || a.enrolledStudentId == null) return null;
+  return (DB.students||[]).find(s=>String(s.id)===String(a.enrolledStudentId)) || null;
+}
+function admissionEnrollAction(a){
+  const st = enrolledStudentFor(a);
+  if(st) return `<span class="badge success">Enrolled ✓</span><button class="btn btn-ghost btn-sm" onclick="openEditStudent('${st.id}')" style="padding:3px 8px;font-size:10.5px;">View student</button>`;
+  return `<button class="btn btn-gold btn-sm" onclick="enrollAdmission('${a.id}')" style="padding:3px 8px;font-size:10.5px;">Enroll</button>`;
+}
+// v2.6 (Feature 2): one-click Enroll for an Admitted inquiry. Creates the
+// student through the normal student form (same validation as a manual
+// add), prefilled ONLY from the inquiry's real stored fields — name, class
+// and phone — plus the class fee-structure tuition when one is set;
+// anything missing stays blank for the admin to fill, never invented.
+// The inquiry is marked enrolled (enrolledStudentId) by saveStudent once
+// the student is actually created, so a cancelled form enrols nobody and
+// the same inquiry can never be enrolled twice.
+function enrollAdmission(id){
+  const a = DB.admissions.find(x=>String(x.id)===String(id));
+  if(!a){ toast('Inquiry not found'); return; }
+  if(a.stage !== 'Admitted'){ toast('Move the inquiry to Admitted first, then enroll.'); return; }
+  if(enrolledStudentFor(a)){ toast('This inquiry is already enrolled.'); RENDER.admissions(); return; }
+  const fs = (DB.feeStructure||[]).find(x=>x.cls===a.cls) || {};
+  const prefill = { name:a.name, cls:a.cls, phone:a.phone };
+  if(fs.tuition != null && fs.tuition !== '') prefill.monthlyFee = fs.tuition;
+  pendingAdmissionId = a.id;
+  openAddStudent(prefill);
 }
 function openAddAdmission(id){
   // v2.3.1: the same form edits an existing inquiry — prefilled like the
@@ -2952,6 +2989,8 @@ function renderAttendanceRegister(){
     </div>
     <div class="field"><input type="month" value="${attDate.slice(0,7)}" onchange="attDate=this.value+'-01';RENDER.attendance();"></div>
     <div class="field"><select onchange="editingAttClass=this.value.replace('Class ','');RENDER.attendance();">${DB.classes.map(c=>`<option ${c===editingAttClass?'selected':''}>Class ${escapeHtml(c)}</option>`).join('')}</select></div>
+    <div class="spacer"></div>
+    <button class="btn btn-ghost btn-sm" onclick="printRegister()">${icon('print')} Print</button>
   </div>
   <div class="table-wrap"><table style="min-width:900px;">
     <thead><tr><th>Student</th>${Array.from({length:daysInMonth},(_,i)=>`<th style="text-align:center;">${i+1}</th>`).join('')}<th style="text-align:center;">%</th></tr></thead>
@@ -2970,6 +3009,42 @@ function renderAttendanceRegister(){
       }).join('') || '<tr><td colspan="'+(daysInMonth+2)+'" style="text-align:center;padding:24px;color:var(--slate-soft);">No students in this class.</td></tr>'}
     </tbody>
   </table></div>`;
+}
+// Printable monthly register (v2.7): days 1–31 from the SAME days-in-month
+// logic as the on-screen register (v2.5 fix — new Date(y, m, 0).getDate(),
+// never a hard-coded day count), P/A/L marks exactly as stored, on the
+// school letterhead. Reuses feeDocHeadHTML + genericPrint, same as
+// printDatesheet (v2.2). Unmarked days stay blank — no marks are invented.
+// A 31-day grid is wide, so the printout hints landscape via @page.
+function printRegister(){
+  const [y, m] = attDate.split('-').map(Number);
+  const daysInMonth = new Date(y, m, 0).getDate();
+  const roster = DB.students.filter(s=>s.cls===editingAttClass);
+  if(!roster.length){ toast('No students in Class '+editingAttClass+' — nothing to print'); return; }
+  const monthRecs = (DB.attendance||[]).filter(a=>a.cls===editingAttClass && a.date.startsWith(attDate.slice(0,7)));
+  const dayMap = {};
+  monthRecs.forEach(a=>{ dayMap[a.date] = cleanAttendanceRecords(a.cls, a.records||{}).cleaned; });
+  const monthLabel = new Date(y, m-1, 1).toLocaleDateString('en-GB',{month:'long',year:'numeric'});
+  const rows = roster.map(st=>{
+    let p=0, total=0;
+    const cells = Array.from({length:daysInMonth},(_,i)=>{
+      const dk = attDate.slice(0,7)+'-'+String(i+1).padStart(2,'0');
+      const v = dayMap[dk] ? dayMap[dk][st.id] : null;
+      if(v){ total++; if(v==='P') p++; }
+      const col = v==='P' ? '#1a7f37' : v==='A' ? '#c0392b' : v==='L' ? '#b7791f' : '#999';
+      return `<td style="border:1px solid #ddd;padding:4px 2px;text-align:center;color:${col};font-weight:700;">${v||'·'}</td>`;
+    }).join('');
+    const pct = total ? Math.round(p/total*100) : null;
+    return `<tr><td style="border:1px solid #ddd;padding:5px 8px;white-space:nowrap;">${escapeHtml(st.name)} <span style="color:#888;font-size:10px;">(${escapeHtml(st.roll)})</span></td>${cells}<td style="border:1px solid #ddd;padding:5px 8px;text-align:center;font-weight:800;">${pct===null?'—':pct+'%'}</td></tr>`;
+  }).join('');
+  const body = `<div style="font-size:12px;color:#555;margin-bottom:12px;">Class ${escapeHtml(editingAttClass)} · ${escapeHtml(monthLabel)} · P = Present, A = Absent, L = Leave</div>
+    <table style="width:100%;border-collapse:collapse;font-size:10px;margin-bottom:18px;">
+    <thead><tr style="background:#f4f1e8;"><th style="border:1px solid #ddd;padding:5px 8px;text-align:left;">Student</th>${Array.from({length:daysInMonth},(_,i)=>`<th style="border:1px solid #ddd;padding:4px 2px;text-align:center;">${i+1}</th>`).join('')}<th style="border:1px solid #ddd;padding:5px 8px;text-align:center;">%</th></tr></thead>
+    <tbody>${rows}</tbody></table>`;
+  const html = `<style>@media print{@page{size:landscape}}</style><div style="padding:28px;font-family:Arial,sans-serif;color:#222;background:#fff;">${feeDocHeadHTML('Monthly Register — Class '+editingAttClass+' — '+monthLabel)}${body}
+    <div style="text-align:center;margin-top:26px;font-size:10.5px;color:#aaa;">${escapeHtml(DB.settings.schoolName)} · ${escapeHtml(DB.settings.contact||'')}</div></div>`;
+  genericPrint(html, 'Monthly Register — Class '+editingAttClass+' — '+monthLabel);
+  toast('Register ready to print ✓');
 }
 // Principal view: which classes have no attendance marked for the selected date (P1-3)
 function renderUnmarkedView(){
@@ -3700,6 +3775,7 @@ function renderResultBuilder(){
 
     <div style="display:flex;gap:10px;flex-wrap:wrap;margin-top:18px;">
       ${isParent ? '' : `<button class="btn btn-gold" onclick="saveResultCard()">${icon('exams')} Save Result</button>`}
+      ${isParent ? '' : `<button class="btn btn-ghost" onclick="openMarksImport()">${icon('upload')} Import Marks (CSV)</button>`}
       <button class="btn btn-ghost" onclick="rcPrint()">${icon('print')} Print Letterhead Copy</button>
       <button class="btn btn-ghost" onclick="rcDownloadPDF()">${icon('download')} Download as PDF</button>
       <button class="btn btn-ghost" onclick="rcShareWhatsApp()">${icon('notices')} Share on WhatsApp</button>
@@ -3933,6 +4009,283 @@ async function saveClassMarks(examId){
   toast('Saved '+saved+' marks'+(skipped?(' — '+skipped+' skipped (obtained > total)'):'')+' ✓');
 }
 
+/* ---------------- MARKS CSV IMPORT (v2.7, Feature 3) ----------
+   Import marks for a whole class from a CSV file, into the same exam
+   the Result Card Builder is showing.
+   COLUMN FORMAT (a) — one row per student: first column "Roll No",
+   then one column per subject (subject names as headers, matching the
+   builder's subject list for this exam). Chosen because the builder
+   itself is a per-student grid (rcState.subjects: name/total/obtained)
+   and the class marks entry modal already uses the same shape ("One
+   row per student, one column per subject"), so each imported row maps
+   one-to-one onto one saveResultCard() call — the exact save path the
+   manual builder uses. Format (b) (one row per mark: roll, subject,
+   obtained) was NOT used: the builder's save path is per-student, not
+   per-mark.
+   FLOW: pick file → parse → validate → PREVIEW (valid rows + invalid
+   rows listed by row number + reason) → explicit Confirm → save
+   through saveResultCard() per student. Cancel discards everything;
+   nothing is saved before Confirm. Validation is strict: a row with
+   ANY problem is skipped whole — no value is ever guessed, corrected
+   or auto-fixed. A blank cell means "no marks for that subject" (the
+   builder's "—"), exactly like leaving a field blank by hand. Subject
+   totals come from marks already saved for this exam, else from the
+   builder's current subjects — never assumed. */
+
+let marksImportState = null;
+
+// Subjects + real totals for the import: marks already saved for this
+// exam carry the exam's real totals; otherwise the builder's current
+// subjects (the selected student's saved marks, or the five defaults:
+// English 100, Mathematics 100, Science 100, Urdu 100, Islamiat 50).
+function marksImportSubjects(){
+  if(!rcState) return defaultRcSubjects().map(s=>({name:s.name, total:Number(s.total)||0}));
+  const saved = (DB.results||[]).filter(r=>String(r.examId)===String(rcExamKey()) || r.examName===rcState.examName);
+  const seen = {};
+  const fromSaved = [];
+  for(const r of saved){
+    if(!seen[r.subject]){ seen[r.subject]=true; fromSaved.push({name:r.subject, total:Number(r.total)||0}); }
+  }
+  if(fromSaved.length) return fromSaved;
+  return rcState.subjects.map(s=>({name:s.name, total:Number(s.total)||0}));
+}
+
+function openMarksImport(){
+  if(DB.user.role==='Parent'){ toast('Marks import is not available on parent accounts.'); return; }
+  if(!rcState) return;
+  const cur = DB.students.find(x=>String(x.id)===String(rcState.studentId));
+  const subjects = marksImportSubjects();
+  marksImportState = { cls:(cur && cur.cls) || DB.classes[0], examName:rcState.examName, subjects, valid:[], invalid:[], headerError:'', rawText:'' };
+  const totalsLine = subjects.map(s=>escapeHtml(s.name)+' '+Number(s.total)).join(', ');
+  openModal(`
+    <div class="modal-head"><h3>Import Marks (CSV) — ${escapeHtml(rcState.examName)}</h3><button class="close-x" onclick="closeModal()" aria-label="Close">✕</button></div>
+    <div class="modal-body">
+      <div style="font-size:12.5px;color:var(--slate-soft);line-height:1.7;margin-bottom:12px;">
+        <b style="color:var(--ink);">Format — one row per student:</b> first column <b>"Roll No"</b>, then one column per subject:
+        <b>${subjects.map(s=>escapeHtml(s.name)).join(', ')}</b>. This matches the Result Card Builder's per-student grid.
+        <br>Totals for this exam: <b>${totalsLine}</b>. Obtained marks must be a number from 0 up to the subject's total.
+        <br><b>Rules:</b> the roll number must belong to a student in the selected class. A blank cell means "no marks for that subject" (nothing is saved for it). A row with any problem is listed below and skipped whole — nothing is guessed or corrected automatically.
+        <br>Nothing is saved until you press <b>"Confirm Import"</b>. Cancel closes this window without saving anything.
+      </div>
+      <div class="grid g2" style="align-items:end;">
+        <div class="field"><label>Class</label><select id="marksImportClass" onchange="marksImportClassChanged(this.value)">${DB.classes.map(c=>`<option ${c===marksImportState.cls?'selected':''}>${escapeHtml(c)}</option>`).join('')}</select></div>
+        <div class="field"><label>Exam</label><div style="font-size:14px;font-weight:700;padding:8px 0;">${escapeHtml(rcState.examName)}</div></div>
+      </div>
+      <button class="btn btn-ghost btn-sm" onclick="downloadMarksImportTemplate()">${icon('download')} Download Sample Template</button>
+      <span style="font-size:12px;color:var(--slate-soft);margin-left:8px;">The sample has one EXAMPLE row (MPS-1001) with placeholder marks — replace it with real marks before importing.</span>
+      <div class="field" style="margin-top:14px;"><label>Choose CSV File</label><input type="file" id="marksImportFile" accept=".csv" onchange="handleMarksImportFile(event)"></div>
+      <div id="marksImportPreview"></div>
+    </div>
+    <div class="modal-foot">
+      <button class="btn btn-ghost" onclick="closeModal()">Cancel</button>
+      <button class="btn btn-primary" id="marksImportConfirmBtn" style="width:auto;display:none;" onclick="confirmMarksImport()">Confirm Import</button>
+    </div>
+  `);
+}
+
+function marksImportClassChanged(cls){
+  if(!marksImportState) return;
+  marksImportState.cls = cls;
+  // Re-validate the already-picked file against the new class.
+  if(marksImportState.rawText) validateAndRenderMarksImport();
+}
+
+function marksImportCsvCell(v){
+  const s = String(v===null||v===undefined?'':v);
+  return /[",\n]/.test(s) ? '"'+s.replace(/"/g,'""')+'"' : s;
+}
+
+function downloadMarksImportTemplate(){
+  if(!marksImportState) return;
+  const subs = marksImportState.subjects;
+  const header = ['Roll No'].concat(subs.map(s=>s.name));
+  // EXAMPLE row only — placeholder values at 80% of each subject total
+  // (e.g. 80 of 100, 40 of 50). MPS-1001 is a real roll-number format.
+  // These are NOT real marks: replace the row with real marks.
+  const example = ['MPS-1001'].concat(subs.map(s=>Math.round(Number(s.total||0)*0.8)));
+  const csv = [header, example].map(r=>r.map(marksImportCsvCell).join(',')).join('\n');
+  const blob = new Blob([csv], {type:'text/csv'});
+  const a = document.createElement('a');
+  a.href = URL.createObjectURL(blob);
+  a.download = 'marks-import-template.csv';
+  a.click();
+  toast('Sample template downloaded ✓ — replace the EXAMPLE row with real marks.');
+}
+
+// Small CSV parser (quoted fields, commas inside quotes, CRLF/LF).
+// Returns rows of cells; row index + 1 is the CSV line number, which the
+// invalid-row list reports. No dependency on XLSX: row numbers matter
+// here, and sheet_to_json would lose them.
+function parseMarksCSV(text){
+  const rows = [];
+  let row = [], cur = '', inQ = false;
+  const s = String(text||'').replace(/^\uFEFF/, '');
+  for(let i=0;i<s.length;i++){
+    const ch = s[i];
+    if(inQ){
+      if(ch==='"'){ if(s[i+1]==='"'){ cur+='"'; i++; } else inQ=false; }
+      else cur+=ch;
+    } else if(ch==='"' && cur===''){ inQ=true; }
+    else if(ch===','){ row.push(cur); cur=''; }
+    else if(ch==='\n' || ch==='\r'){ if(ch==='\r' && s[i+1]==='\n') i++; row.push(cur); cur=''; rows.push(row); row=[]; }
+    else cur+=ch;
+  }
+  if(cur!=='' || row.length){ row.push(cur); rows.push(row); }
+  return rows;
+}
+
+// Strict validation of every data row. Returns {valid, invalid,
+// headerError}. valid rows: {studentId, studentName, roll, subjects:
+// [{name,total,obtained}]} with only the subjects that have marks.
+// invalid rows: {row (CSV line number), roll, reasons[]}. A row with ANY
+// problem is skipped whole — never partially imported, never fixed up.
+function validateMarksImportRows(grid, cls, subjects){
+  const result = { valid:[], invalid:[], headerError:'' };
+  if(!grid.length){ result.headerError='The file is empty.'; return result; }
+  const norm = h=>String(h||'').trim().toLowerCase();
+  const header = grid[0].map(h=>String(h||'').trim());
+  if(['roll no','roll','roll number'].indexOf(norm(header[0]))===-1){
+    result.headerError='The first column must be "Roll No" — found "'+(header[0]||'(blank)')+'". Download the sample template to see the exact format.';
+    return result;
+  }
+  const colFor = {};
+  const problems = [];
+  subjects.forEach((sub)=>{
+    const idx = header.findIndex((h,ci)=>ci>0 && norm(h)===norm(sub.name));
+    if(idx===-1) problems.push('Missing column: "'+sub.name+'"');
+    else colFor[sub.name]=idx;
+  });
+  header.forEach((h,ci)=>{
+    if(ci===0) return;
+    if(!subjects.some(sub=>norm(sub.name)===norm(h))) problems.push('Unknown column: "'+h+'"');
+  });
+  if(problems.length){
+    result.headerError = problems.join(' · ')+'. The columns must match the subjects for this exam exactly: Roll No, '+subjects.map(s=>s.name).join(', ')+'.';
+    return result;
+  }
+  const roster = DB.students.filter(x=>x.cls===cls && x.status==='Active');
+  const byRoll = {};
+  roster.forEach(st=>{ byRoll[String(st.roll||'').trim().toLowerCase()] = st; });
+  const seenRolls = {};
+  for(let r=1;r<grid.length;r++){
+    const lineNo = r+1; // CSV line number: the header is line 1.
+    const row = grid[r];
+    if(row.every(c=>String(c||'').trim()==='')) continue; // blank line: skipped silently
+    const reasons = [];
+    const rollRaw = String(row[0]||'').trim();
+    let student = null;
+    if(!rollRaw){
+      reasons.push('Roll number is blank');
+    } else {
+      student = byRoll[rollRaw.toLowerCase()] || null;
+      if(!student) reasons.push('Roll "'+rollRaw+'" not found in Class '+cls);
+    }
+    const marks = [];
+    let anyMark = false;
+    subjects.forEach((sub)=>{
+      const cell = String(row[colFor[sub.name]] ?? '').trim();
+      if(cell==='') return; // blank = no marks for this subject (builder's "—")
+      const val = parseNum(cell);
+      if(!Number.isFinite(val)){ reasons.push(sub.name+': "'+cell+'" is not a number'); return; }
+      if(val < 0){ reasons.push(sub.name+': '+val+' is below 0'); return; }
+      if(val > Number(sub.total)){ reasons.push(sub.name+': '+val+' is more than the total ('+sub.total+')'); return; }
+      anyMark = true;
+      marks.push({name:sub.name, total:Number(sub.total)||0, obtained:val});
+    });
+    if(student && !anyMark && !reasons.length) reasons.push('No marks entered for any subject');
+    // A duplicate counts only against a row already accepted as valid —
+    // a skipped (invalid) row never claims its roll, so a good row for
+    // the same student is not blocked by an earlier bad one.
+    if(student && seenRolls[rollRaw.toLowerCase()]) reasons.push('Roll "'+rollRaw+'" already appears on row '+seenRolls[rollRaw.toLowerCase()]);
+    if(reasons.length){ result.invalid.push({row:lineNo, roll:rollRaw||'—', reasons}); continue; }
+    seenRolls[rollRaw.toLowerCase()] = lineNo;
+    result.valid.push({studentId:student.id, studentName:student.name, roll:student.roll, subjects:marks});
+  }
+  return result;
+}
+
+function handleMarksImportFile(evt){
+  const file = evt.target.files && evt.target.files[0];
+  if(!file || !marksImportState) return;
+  const reader = new FileReader();
+  reader.onload = function(e){
+    marksImportState.rawText = String(e.target.result||'');
+    validateAndRenderMarksImport();
+  };
+  reader.onerror = function(){ toast('⚠️ Could not read that file.'); };
+  reader.readAsText(file);
+}
+
+function validateAndRenderMarksImport(){
+  const st = marksImportState;
+  if(!st) return;
+  const grid = parseMarksCSV(st.rawText||'');
+  const res = validateMarksImportRows(grid, st.cls, st.subjects);
+  st.valid = res.valid; st.invalid = res.invalid; st.headerError = res.headerError;
+  renderMarksImportPreview();
+}
+
+function renderMarksImportPreview(){
+  const area = document.getElementById('marksImportPreview');
+  const btn = document.getElementById('marksImportConfirmBtn');
+  if(!area || !marksImportState) return;
+  const st = marksImportState;
+  if(st.headerError){
+    area.innerHTML = `<div style="margin-top:16px;padding:12px 14px;border:1px solid var(--danger);border-radius:8px;background:#fdf3f3;font-size:13px;line-height:1.6;color:var(--danger);">⚠️ ${escapeHtml(st.headerError)}</div>`;
+    if(btn) btn.style.display='none';
+    return;
+  }
+  const subs = st.subjects;
+  const shown = st.valid.slice(0,10);
+  area.innerHTML = `
+    <div style="margin-top:16px;padding-top:14px;border-top:1px solid var(--line);">
+      <div style="font-size:13px;line-height:1.6;margin-bottom:10px;"><b style="color:var(--ink);">${st.valid.length} row(s) ready to import</b> · ${st.invalid.length} row(s) will be skipped. Check the preview, then press "Confirm Import" — nothing is saved before that.</div>
+      ${st.valid.length ? `
+      <div class="table-wrap" style="margin-bottom:12px;"><table style="font-size:12px;">
+        <thead><tr><th>Student</th>${subs.map(s=>`<th>${escapeHtml(s.name)} <span style="font-weight:400;color:var(--slate-soft);">/${s.total}</span></th>`).join('')}</tr></thead>
+        <tbody>${shown.map(v=>`<tr><td>${escapeHtml(v.studentName)} <span style="color:var(--slate-soft);">(${escapeHtml(v.roll)})</span></td>${subs.map(s=>{ const m=v.subjects.find(x=>x.name===s.name); return `<td class="tabular">${m?m.obtained:'—'}</td>`; }).join('')}</tr>`).join('')}</tbody>
+      </table></div>
+      ${st.valid.length>10 ? `<div style="font-size:12px;color:var(--slate-soft);margin-bottom:12px;">…and ${st.valid.length-10} more valid row(s).</div>` : ''}` : `
+      <div style="font-size:13px;color:var(--slate-soft);margin-bottom:12px;">No valid rows yet — fix the rows below, or pick a different file.</div>`}
+      ${st.invalid.length ? `
+      <div><b style="font-size:12.5px;color:var(--danger);">Skipped rows — fix these in the file and re-import:</b>
+        <ul style="margin:6px 0 0;padding-left:18px;font-size:12.5px;line-height:1.7;color:var(--danger);">
+          ${st.invalid.map(iv=>`<li>Row ${iv.row} (${escapeHtml(iv.roll)}): ${escapeHtml(iv.reasons.join('; '))}</li>`).join('')}
+        </ul>
+      </div>` : ''}
+    </div>
+  `;
+  if(btn) btn.style.display = st.valid.length ? 'inline-flex' : 'none';
+}
+
+// Confirm is the ONLY path that saves. Each valid row is saved through
+// saveResultCard() — the exact save function the manual Result Card
+// Builder uses (same upsert into DB.results via apiCreate/apiUpdate, same
+// grade, same exam). The builder's own student/exam/subjects are saved
+// aside first and restored afterwards, so the import never disturbs the
+// card the teacher was working on. Cancel (closeModal) saves nothing.
+async function confirmMarksImport(){
+  if(DB.user.role==='Parent'){ toast('Marks import is not available on parent accounts.'); return; }
+  const st = marksImportState;
+  if(!st || !st.valid.length){ toast('Nothing to import — pick a CSV file with at least one valid row first.'); return; }
+  const btn = document.getElementById('marksImportConfirmBtn');
+  if(btn){ btn.disabled = true; btn.textContent = 'Importing…'; }
+  const keep = { studentId:rcState.studentId, examId:rcState.examId, examName:rcState.examName, subjects:rcState.subjects };
+  let savedStudents = 0, savedSubjects = 0;
+  for(const row of st.valid){
+    rcState.studentId = row.studentId;
+    rcState.subjects = row.subjects.map(m=>({name:m.name, total:m.total, obtained:m.obtained}));
+    await saveResultCard();
+    savedStudents++; savedSubjects += row.subjects.length;
+  }
+  rcState.studentId = keep.studentId; rcState.examId = keep.examId; rcState.examName = keep.examName; rcState.subjects = keep.subjects;
+  const skipped = st.invalid.length;
+  marksImportState = null;
+  closeModal();
+  renderResultBuilder();
+  toast('Imported marks for '+savedStudents+' student(s) ('+savedSubjects+' subjects)'+(skipped ? ' — '+skipped+' row(s) skipped' : '')+' ✓');
+}
+
 function rcBuildLetterheadHTML(s, totalObtained, totalPossible, pct, overall){
   const set = DB.settings;
   if(!s) return '<div style="padding:30px;">Select a student first.</div>';
@@ -4129,6 +4482,7 @@ RENDER.timetable = function(forceReload){
       ? `<span class="badge neutral">Class ${currentTtClass} only</span>`
       : `<div class="field"><select id="ttClassSelect" onchange="currentTtClass=this.value;RENDER.timetable();">${DB.classes.map(c=>`<option ${c===currentTtClass?'selected':''}>${escapeHtml(c)}</option>`).join('')}</select></div>`}
     <div class="spacer"></div>
+    <button class="btn btn-ghost btn-sm" onclick="printTimetable()">${icon('print')} Print</button>
     ${canEdit ? `<button class="btn btn-ghost btn-sm" id="ttAddBtn" onclick="addTtRow()">${icon('plus')} Add Period</button>` : ''}
     ${canEdit ? `<button class="btn btn-gold btn-sm" id="ttSaveBtn" onclick="saveTimetable()">${icon('edit')} Save Changes</button>` : ''}
   </div>
@@ -4163,6 +4517,26 @@ function refreshTtGrid(){
   // RENDER.timetable() preserves the working grid for the current class.
   if(holder && workingTtGrid.length) holder.innerHTML = renderTtGridHtml(true);
   else RENDER.timetable();
+}
+// Printable weekly timetable (v2.7): the SELECTED class's SAVED grid only,
+// on the school letterhead. Reuses feeDocHeadHTML + genericPrint, same as
+// printDatesheet (v2.2). Reads the stored record, not the working grid, so
+// unsaved edits are never printed; a class with no saved periods prints
+// nothing — the empty state is never invented (B17).
+function printTimetable(){
+  const saved = (DB.timetables||[]).find(t=>t.cls===currentTtClass);
+  const grid = saved ? (saved.grid||[]) : [];
+  if(!grid.length){ toast('No timetable saved for Class '+currentTtClass+' yet — nothing to print'); return; }
+  const body = `<table style="width:100%;border-collapse:collapse;font-size:12.5px;margin-bottom:18px;">
+    <thead><tr style="background:#f4f1e8;"><th style="border:1px solid #ddd;padding:8px 10px;text-align:left;">Time</th>${DB.ttDays.map(d=>`<th style="border:1px solid #ddd;padding:8px 10px;text-align:left;">${escapeHtml(d)}</th>`).join('')}</tr></thead>
+    <tbody>${grid.map(row=>`<tr><td style="border:1px solid #ddd;padding:7px 10px;font-weight:700;white-space:nowrap;">${escapeHtml(row.time)}</td>${(row.cells||[]).map(cell=>{
+      if(cell.subject==='Break') return `<td style="border:1px solid #ddd;padding:7px 10px;color:#888;">Break</td>`;
+      return `<td style="border:1px solid #ddd;padding:7px 10px;">${escapeHtml(cell.subject||'—')}${cell.teacher?`<br><span style="font-size:11px;color:#777;">${escapeHtml(cell.teacher)}</span>`:''}${cell.room?`<br><span style="font-size:11px;color:#777;">Room ${escapeHtml(cell.room)}</span>`:''}</td>`;
+    }).join('')}</tr>`).join('')}</tbody></table>`;
+  const html = `<div style="padding:34px;font-family:Arial,sans-serif;color:#222;background:#fff;">${feeDocHeadHTML('Weekly Timetable — Class '+currentTtClass)}${body}
+    <div style="text-align:center;margin-top:26px;font-size:10.5px;color:#aaa;">${escapeHtml(DB.settings.schoolName)} · ${escapeHtml(DB.settings.contact||'')}</div></div>`;
+  genericPrint(html, 'Weekly Timetable — Class '+currentTtClass);
+  toast('Timetable ready to print ✓');
 }
 function openEditTtCell(ri,ci){
   if(ttSaving){ toast('Timetable is saving — please wait a moment before editing.'); return; }
@@ -4401,7 +4775,7 @@ RENDER.fees = function(){
           <td>${escapeHtml(f.method)}</td>
           <td class="tabular">${f.paid>0?friendlyDate(f.date):'—'}</td>
           <td><span class="badge ${bal===0?'success':(overdue?'danger':(f.paid>0?'warn':'danger'))}">${bal===0?'Paid':overdue?'Overdue':(f.paid>0?'Partial':'Unpaid')}</span></td>
-          ${['Admin','Accountant'].includes(DB.user.role)?`<td style="white-space:nowrap;"><button class="btn btn-ghost btn-sm" onclick="printFeeReceipt('${f.id}')">Receipt</button> <button class="btn btn-ghost btn-sm" onclick="printFeeChallan('${f.studentId}','${escapeHtml(f.month)}')">Challan</button> <button class="icon-btn" aria-label="Delete fee record" onclick="deleteFee('${f.id}')">${icon('trash')}</button></td>`:''}
+          ${['Admin','Accountant'].includes(DB.user.role)?`<td style="white-space:nowrap;">${f.paid>0?`<button class="btn btn-ghost btn-sm" onclick="sendFeeReceiptWhatsApp('${f.id}')">WhatsApp</button> `:''}<button class="btn btn-ghost btn-sm" onclick="printFeeReceipt('${f.id}')">Receipt</button> ${f.kind==='library-fine'?'':`<button class="btn btn-ghost btn-sm" onclick="printFeeChallan('${f.studentId}','${escapeHtml(f.month)}')">Challan</button> `}<button class="icon-btn" aria-label="Delete fee record" onclick="deleteFee('${f.id}')">${icon('trash')}</button></td>`:''}
         </tr>`;
       }).join('') || `<tr><td colspan="10" style="text-align:center;padding:24px;color:var(--slate-soft);">No fee records match this filter.</td></tr>`}
     </tbody>
@@ -4472,9 +4846,9 @@ RENDER.fees = function(){
 
   <div class="toolbar" style="margin-top:26px;"><h2 style="margin:0;font-family:'Fraunces';font-size:18px;color:var(--ink);">Defaulter List</h2><div class="spacer"></div>
     <button class="btn btn-ghost btn-sm" onclick="copyAllReminders()">Copy all reminders</button>
-    <button class="btn btn-gold btn-sm" onclick="bulkRemindDefaulters()">Remind all on WhatsApp</button>
+    <button class="btn btn-gold btn-sm" onclick="remindAllDefaulters()">Remind All</button>
   </div>
-  <div class="section-sub" style="margin-top:2px;">Every student with outstanding dues. "Remind all" opens one WhatsApp chat per parent (your browser may block extra tabs — use "Copy all reminders" as a fallback).</div>
+  <div class="section-sub" style="margin-top:2px;">Every student with outstanding dues. "Remind All" opens one WhatsApp chat at a time — tap Next for the next parent. Students with no valid phone are skipped.</div>
   <div class="table-wrap"><table>
     <thead><tr><th>Student</th><th>Class</th><th>Dues</th><th></th></tr></thead>
     <tbody>
@@ -4621,7 +4995,7 @@ function printFeeReceipt(feeId){
   const bd = feeBreakdownFor(stu, f.month);
   const html = `<div style="padding:34px;font-family:Arial,sans-serif;color:#222;background:#fff;">${feeDocHeadHTML('Fee Receipt')}
     ${feeDocStudentTableHTML(stu, f.month, `<tr><td style="padding:4px 0;color:#777;">Receipt No.</td><td style="font-weight:700;">RCPT-${String(f.id).slice(0,8).toUpperCase()}</td><td style="padding:4px 0;color:#777;">Paid On</td><td style="font-weight:700;">${friendlyDate(f.date)}</td></tr><tr><td style="padding:4px 0;color:#777;">Payment Method</td><td style="font-weight:700;">${escapeHtml(f.method)}</td><td style="padding:4px 0;color:#777;">Due Date</td><td style="font-weight:700;">${f.dueDate?friendlyDate(f.dueDate):'—'}</td></tr>`)}
-    ${feeDocRowsHTML([['Tuition fee — '+f.month, f.amount],['Amount paid', -f.paid],['Balance remaining', f.amount-f.paid]], f.amount)}
+    ${feeDocRowsHTML([[(f.kind==='library-fine'?f.month:'Tuition fee — '+f.month), f.amount],['Amount paid', -f.paid],['Balance remaining', f.amount-f.paid]], f.amount)}
     <p style="font-size:13px;line-height:1.8;">Received with thanks the sum of <b>${fmt(f.paid)}</b> from the guardian of <b>${escapeHtml(stu.name)}</b> towards the fee for <b>${escapeHtml(f.month)}</b>.${(f.amount-f.paid)>0?' Balance of '+fmt(f.amount-f.paid)+' remains payable.':''}</p>
     <div style="display:flex;justify-content:space-between;margin-top:50px;font-size:12px;color:#555;"><div style="text-align:center;width:170px;"><div style="border-top:1px solid #999;padding-top:6px;">Received By (Accounts)</div></div><div style="text-align:center;width:170px;"><div style="border-top:1px solid #999;padding-top:6px;">Principal</div></div></div>
     <div style="text-align:center;margin-top:26px;font-size:10.5px;color:#aaa;">${escapeHtml(DB.settings.schoolName)} · ${escapeHtml(DB.settings.contact||'')}</div></div>`;
@@ -4693,27 +5067,93 @@ function saveFeeStructure(cls){
   closeModal(); RENDER.fees();
   saveCloudSettings().then(ok=>{ if(ok) toast('Fee structure saved for Class '+cls+' ✓'); });
 }
-function defaulterReminderText(s){
-  return `Assalam-o-Alaikum ${s.parent},\n\nThis is a gentle reminder from *${DB.settings.schoolName}* that ${s.name}'s (Class ${s.cls}-${s.sec}, Roll ${s.roll}) school fee of *${fmt(studentDues(s))}* is currently pending. Fees are due by the *1st of every month*.\n\nKindly clear the dues at your earliest convenience. For any questions, contact us at ${DB.settings.contact}.\n\nJazakAllah Khair.`;
+// v2.7 (Feature 5): the SINGLE fee-reminder message builder. sendFeeReminder,
+// copyAllReminders and the guided Remind All queue all use this one text, so
+// the wording can never drift apart again. The text is sendFeeReminder's
+// exact message, unchanged.
+function feeReminderMessage(s){
+  return `Assalam-o-Alaikum ${s.parent},\n\nThis is a gentle reminder from *${DB.settings.schoolName}* that ${s.name}'s (Class ${s.cls}-${s.sec}, Roll ${s.roll}) school fee of *${fmt(studentDues(s))}* is currently pending. As a reminder, fees are due by the *1st of every month*.\n\nKindly clear the dues at your earliest convenience. For any questions, feel free to contact us at ${DB.settings.contact}.\n\nJazakAllah Khair.`;
 }
-function bulkRemindDefaulters(){
+// Opens ONE defaulter's WhatsApp chat with the shared reminder text. Called
+// only from a user tap — remindAllDefaulters (first chat) and remindQueueNext
+// (each next chat). Never called from a loop or a timer.
+function openReminderChat(s){
+  const number = toWhatsAppNumber(s.phone);
+  if(!number) return false; // caller already filtered; never open wa.me with a bad number
+  window.open('https://wa.me/'+number+'?text='+encodeURIComponent(feeReminderMessage(s)), '_blank');
+  return true;
+}
+// v2.7 (Feature 5): guided Remind All queue. WhatsApp opens ONE chat at a
+// time, so there is no blast: Remind All opens the first defaulter's chat and
+// each "Next" tap opens the next one. Nothing auto-sends and nothing opens
+// without a tap. Students with no valid phone are skipped and listed at the
+// end. The queue can be cancelled/closed at any time.
+let remindQueue = null;
+function remindAllDefaulters(){
   const list = defaultersList(DB.students);
   if(!list.length){ toast('No defaulters to remind'); return; }
-  let opened = 0, skipped = 0;
-  list.forEach((s, i)=>{
-    const number = toWhatsAppNumber(s.phone);
-    if(!number){ skipped++; return; }
-    setTimeout(()=>{
-      window.open('https://wa.me/'+number+'?text='+encodeURIComponent(defaulterReminderText(s)), '_blank');
-    }, i*900);
-    opened++;
-  });
-  toast('Opening '+opened+' WhatsApp chats'+(skipped?(' — '+skipped+' skipped (no valid phone)'):'')+'. If your browser blocks the extra tabs, use "Copy all reminders" instead.');
+  const valid = [], skipped = [];
+  list.forEach(s=>{ (toWhatsAppNumber(s.phone) ? valid : skipped).push(s); });
+  remindQueue = { list: valid, skipped: skipped, index: 0 };
+  if(!valid.length){ renderRemindQueue(); return; } // every defaulter skipped — show the skipped list, open nothing
+  openReminderChat(valid[0]); // first chat opens on the Remind All tap
+  renderRemindQueue();
+}
+function remindQueueNext(){
+  if(!remindQueue) return;
+  remindQueue.index++;
+  if(remindQueue.index < remindQueue.list.length){
+    openReminderChat(remindQueue.list[remindQueue.index]); // next chat opens only on this Next tap
+    renderRemindQueue();
+  } else {
+    renderRemindQueueDone();
+  }
+}
+function remindQueueCancel(){
+  remindQueue = null;
+  closeModal();
+}
+function remindQueueSkippedHtml(){
+  if(!remindQueue || !remindQueue.skipped.length) return '';
+  return `<p style="font-size:13px;line-height:1.6;margin:12px 0 0;color:var(--slate-soft);">Skipped — no valid phone: ${remindQueue.skipped.map(s=>escapeHtml(s.name)).join(', ')}</p>`;
+}
+function renderRemindQueue(){
+  if(!remindQueue) return;
+  const q = remindQueue;
+  if(!q.list.length){
+    openModal(`
+      <div class="modal-head"><h3>Remind All</h3><button class="close-x" onclick="remindQueueCancel()">✕</button></div>
+      <div class="modal-body"><p style="font-size:14px;line-height:1.7;margin:0;">No WhatsApp chat could be opened — every defaulter is missing a valid parent phone number. Add phone numbers in the student records first.</p>${remindQueueSkippedHtml()}</div>
+      <div class="modal-foot"><button class="btn btn-ghost" onclick="remindQueueCancel()">Close</button></div>
+    `);
+    return;
+  }
+  const s = q.list[q.index];
+  const last = q.index === q.list.length - 1;
+  openModal(`
+    <div class="modal-head"><h3>Remind All</h3><button class="close-x" onclick="remindQueueCancel()">✕</button></div>
+    <div class="modal-body">
+      <p style="font-size:14px;line-height:1.7;margin:0;">Reminding <b>${q.index+1} of ${q.list.length}</b> — <b>${escapeHtml(s.name)}</b> (Class ${escapeHtml(s.cls)}-${escapeHtml(s.sec)}, Roll ${escapeHtml(s.roll)}) — dues <b style="color:var(--danger);">${fmt(studentDues(s))}</b>.</p>
+      <p style="font-size:13px;line-height:1.6;margin:10px 0 0;color:var(--slate-soft);">Their WhatsApp chat is open with the reminder ready to send. Tap Next to open the next parent's chat, or Cancel to stop.</p>
+      ${remindQueueSkippedHtml()}
+    </div>
+    <div class="modal-foot"><button class="btn btn-ghost" onclick="remindQueueCancel()">Cancel</button><button class="btn btn-gold" style="width:auto;" onclick="remindQueueNext()">${last ? 'Done' : 'Next'}</button></div>
+  `);
+}
+function renderRemindQueueDone(){
+  const q = remindQueue;
+  const opened = q ? q.list.length : 0;
+  remindQueue = null;
+  openModal(`
+    <div class="modal-head"><h3>Remind All — Done</h3><button class="close-x" onclick="closeModal()">✕</button></div>
+    <div class="modal-body"><p style="font-size:14px;line-height:1.7;margin:0;">All reminders opened ✓ — ${opened} WhatsApp chat${opened===1?'':'s'} opened, one per parent.</p>${q && q.skipped.length ? `<p style="font-size:13px;line-height:1.6;margin:12px 0 0;color:var(--slate-soft);">Skipped — no valid phone: ${q.skipped.map(s=>escapeHtml(s.name)).join(', ')}</p>` : ''}</div>
+    <div class="modal-foot"><button class="btn btn-gold" style="width:auto;" onclick="closeModal()">Done</button></div>
+  `);
 }
 function copyAllReminders(){
   const list = defaultersList(DB.students);
   if(!list.length){ toast('No defaulters to remind'); return; }
-  const text = list.map(s=>defaulterReminderText(s)).join('\n\n— — —\n\n');
+  const text = list.map(s=>feeReminderMessage(s)).join('\n\n— — —\n\n');
   if(navigator.clipboard && navigator.clipboard.writeText){
     navigator.clipboard.writeText(text).then(()=>toast('All '+list.length+' reminders copied ✓')).catch(()=>toast('⚠️ Could not copy — please try again.'));
   } else { toast('⚠️ Clipboard not available in this browser.'); }
@@ -4941,7 +5381,7 @@ function feeMonthOptions(){
 }
 function openCollectFee(){
   const first = DB.students[0];
-  const monthOptions = feeMonthOptions();
+  const monthOptions = cfMonthOptions(first ? first.id : null);
   // v2.3: default to the CURRENT month. (Was: the last option = next month,
   // so December payments were recorded as January 2027 by default.)
   const currentMonthLabel = new Date().toLocaleDateString('en-GB',{month:'long',year:'numeric'});
@@ -4949,10 +5389,10 @@ function openCollectFee(){
     <div class="modal-head"><h3>Collect Fee</h3><button class="close-x" onclick="closeModal()">✕</button></div>
     <div class="modal-body">
       <div class="field"><label>Student</label>
-        <select id="cfStudent" onchange="cfPrefillAmount(this.value)">${DB.students.map(s=>`<option value="${s.id}">${escapeHtml(s.name)} (${escapeHtml(s.roll)})</option>`).join('')}</select>
+        <select id="cfStudent" onchange="cfStudentChanged(this.value)">${DB.students.map(s=>`<option value="${s.id}">${escapeHtml(s.name)} (${escapeHtml(s.roll)})</option>`).join('')}</select>
       </div>
       <div class="grid g2">
-        <div class="field"><label>Fee Month</label><select id="cfMonth" onchange="cfPrefillAmount(document.getElementById('cfStudent').value)">${monthOptions.map((m)=>`<option value="${m}" ${m===currentMonthLabel?'selected':''}>${m}</option>`).join('')}</select></div>
+        <div class="field"><label>Fee Month</label><select id="cfMonth" onchange="cfPrefillAmount(document.getElementById('cfStudent').value)">${monthOptions.map((m)=>`<option value="${escapeHtml(m)}" ${m===currentMonthLabel?'selected':''}>${escapeHtml(m)}</option>`).join('')}</select></div>
         <div class="field"><label>Amount (PKR)</label><input type="text" inputmode="decimal" id="cfAmount" placeholder="6000" value="" oninput="cfRefreshState()"></div>
       </div>
       <div id="cfBalanceLine" style="font-size:12.5px;color:var(--slate-soft);margin:2px 0 4px;"></div>
@@ -4967,6 +5407,41 @@ function openCollectFee(){
   // cfPrefillAmount whenever a concession or an unpaid bill existed.
   if(first) cfPrefillAmount(first.id);
 }
+// v2.7 (Feature 4): unpaid library-fine lines for a student, offered as
+// extra "Fee Month" options in the Collect Fee modal. saveFee, cfBalanceFor
+// and cfPrefillAmount all match a fee record by student+month, so offering
+// the fine's own month label lets the NORMAL flow pay it down under the
+// same balance guard — no special payment path, no change to saveFee.
+function libraryFineMonthOptions(studentId){
+  return (DB.fees||[]).filter(f=>f.kind==='library-fine' && String(f.studentId)===String(studentId) && (Number(f.amount)||0)-(Number(f.paid)||0)>0).map(f=>f.month);
+}
+function cfMonthOptions(studentId){
+  const opts = feeMonthOptions();
+  libraryFineMonthOptions(studentId).forEach(m=>{ if(!opts.includes(m)) opts.push(m); });
+  return opts;
+}
+// Rebuild the month options when the student changes (their unpaid fines
+// differ), keeping the current selection when it is still valid.
+function cfStudentChanged(studentId){
+  const monthEl = document.getElementById('cfMonth');
+  if(monthEl){
+    const current = monthEl.value;
+    const opts = cfMonthOptions(studentId);
+    monthEl.innerHTML = opts.map(m=>`<option value="${escapeHtml(m)}">${escapeHtml(m)}</option>`).join('');
+    monthEl.value = opts.includes(current) ? current : new Date().toLocaleDateString('en-GB',{month:'long',year:'numeric'});
+  }
+  cfPrefillAmount(studentId);
+}
+// v2.7 (Feature 4): the fee record for a student+month, preferring one with
+// an unpaid balance. Tuition has one record per month so this is identical
+// there; it only matters when two records share a label (e.g. two library
+// fines for the same book title returned the same day) — a payment must land
+// on the unpaid one, never a fully-paid twin. Falls back to any match so a
+// fully-paid month still refuses with the usual message.
+function feeRecordFor(studentId, month){
+  return (DB.fees||[]).find(f=>String(f.studentId)===String(studentId) && f.month===month && (Number(f.amount)||0)-(Number(f.paid)||0)>0)
+    || (DB.fees||[]).find(f=>String(f.studentId)===String(studentId) && f.month===month) || null;
+}
 function cfPrefillAmount(studentId){
   const s = DB.students.find(x=>String(x.id)===String(studentId));
   const amtField = document.getElementById('cfAmount');
@@ -4975,7 +5450,7 @@ function cfPrefillAmount(studentId){
   // the REMAINING balance on that bill (so a partial payment is easy and an
   // overpayment is never suggested); otherwise the monthly fee as before.
   const monthEl = document.getElementById('cfMonth');
-  const rec = monthEl ? (DB.fees||[]).find(f=>String(f.studentId)===String(s.id) && f.month===monthEl.value) : null;
+  const rec = monthEl ? feeRecordFor(s.id, monthEl.value) : null;
   amtField.value = rec ? Math.max(0,(Number(rec.amount)||0)-(Number(rec.paid)||0)) : studentMonthlyFee(s);
   cfRefreshState(); // v2.5: balance line + Record button state follow every change
 }
@@ -4983,7 +5458,7 @@ function cfPrefillAmount(studentId){
 // at its remaining balance; with no bill, the cap is the monthly fee plus
 // any stored dues (the same cap saveFee enforces on the no-record path).
 function cfBalanceFor(s, month){
-  const rec = (DB.fees||[]).find(f=>String(f.studentId)===String(s.id) && f.month===month);
+  const rec = feeRecordFor(s.id, month);
   if(rec) return { balance: Math.max(0,(Number(rec.amount)||0)-(Number(rec.paid)||0)), hasRecord:true };
   return { balance: Math.max(0, studentMonthlyFee(s) + (Number(s.dues)||0)), hasRecord:false };
 }
@@ -5023,7 +5498,7 @@ async function saveFee(){
   // itself carries the debt — see studentDues). Only a FULLY paid month
   // still refuses, with the old message. An amount above the remaining
   // balance is refused so a bill can never be overpaid.
-  const existing = DB.fees.find(f=>String(f.studentId)===String(stu.id) && f.month===month);
+  const existing = feeRecordFor(stu.id, month);
   if(existing){
     const balance = Math.max(0,(Number(existing.amount)||0)-(Number(existing.paid)||0));
     if(balance<=0){
@@ -5035,8 +5510,8 @@ async function saveFee(){
     const ok = await apiUpdate('fees', existing.id, {paid:newPaid, date:todayLocalISO(), method:document.getElementById('cfMethod').value});
     if(!ok) return;
     existing.paid = newPaid; existing.date = todayLocalISO(); existing.method = document.getElementById('cfMethod').value;
-    closeModal(); RENDER.fees(); saveDB();
-    toast('Payment of '+fmt(amt)+' recorded ✓'+(balance-amt>0?' — '+fmt(balance-amt)+' still due for '+month:' — '+month+' is now fully paid'));
+    RENDER.fees(); saveDB();
+    showFeePaymentSuccess(existing, stu, amt); // v2.6: success state offers the WhatsApp receipt
     return;
   }
   // v2.5: no-record path cap — monthly fee plus stored dues. Without this a
@@ -5055,7 +5530,7 @@ async function saveFee(){
   const newDues = Math.max(0,(stu.dues||0)-amt);
   const ok = await apiUpdate('students', stu.id, {dues:newDues});
   if(ok){ stu.dues = newDues; }
-  closeModal(); RENDER.fees(); saveDB(); toast('Payment of '+fmt(amt)+' recorded ✓');
+  closeModal(); RENDER.fees(); saveDB(); showFeePaymentSuccess(row, stu, amt); // v2.6: success state offers the WhatsApp receipt
 }
 async function deleteFee(id){
   if(!confirm('Delete this fee record? The amount will be added back to the student\'s outstanding dues.')) return;
@@ -5084,8 +5559,66 @@ function sendFeeReminder(id){
   if(!s){ toast('Student not found'); return; }
   const number = toWhatsAppNumber(s.phone);
   if(!number){ toast('⚠️ No valid parent phone number for '+s.name+' — add one in the student record first.'); return; }
-  const message = `Assalam-o-Alaikum ${s.parent},\n\nThis is a gentle reminder from *${DB.settings.schoolName}* that ${s.name}'s (Class ${s.cls}-${s.sec}, Roll ${s.roll}) school fee of *${fmt(studentDues(s))}* is currently pending. As a reminder, fees are due by the *1st of every month*.\n\nKindly clear the dues at your earliest convenience. For any questions, feel free to contact us at ${DB.settings.contact}.\n\nJazakAllah Khair.`;
+  const message = feeReminderMessage(s); // v2.7: single shared builder — same text as Remind All / copy-all
   window.open('https://wa.me/'+number+'?text='+encodeURIComponent(message), '_blank');
+}
+
+// ---- v2.6 (Feature 1): fee receipt on WhatsApp ----
+// A fee record carries NO stored receipt reference (the printed receipt
+// derives its "RCPT-…" label from the record id at print time), so the
+// WhatsApp receipt includes a reference ONLY when the record already has
+// one stored — a number is never invented here.
+function feeReceiptReference(f){
+  if(!f) return '';
+  return String(f.receiptNo || f.receipt || f.reference || f.receiptRef || '');
+}
+// Message built ONLY from real values: school, student, class-section,
+// roll, fee month, amount paid, remaining balance for that month and
+// payment date. amountPaid is the payment just recorded (from the Collect
+// Fee success flow); when re-sent from the fee history it defaults to the
+// record's total paid, matching the printed receipt.
+function feeReceiptMessage(f, stu, amountPaid){
+  const paid = Number(amountPaid ?? f.paid) || 0;
+  const balance = Math.max(0, (Number(f.amount)||0) - (Number(f.paid)||0));
+  const ref = feeReceiptReference(f);
+  const lines = [
+    'Assalam-o-Alaikum ' + stu.parent + ',',
+    '',
+    'Thank you — we have received a fee payment for ' + stu.name + ' (Class ' + stu.cls + '-' + stu.sec + ', Roll ' + stu.roll + ') at *' + DB.settings.schoolName + '*.',
+    '',
+    'Fee month: ' + f.month,
+    'Amount paid: *' + fmt(paid) + '*',
+    balance > 0 ? 'Remaining balance for ' + f.month + ': *' + fmt(balance) + '*' : 'The fee for ' + f.month + ' is now fully paid.',
+    'Payment date: ' + friendlyDate(f.date),
+  ];
+  if(ref) lines.push('Receipt No.: ' + ref);
+  lines.push('', 'JazakAllah Khair.');
+  return lines.join('\n');
+}
+// Opens wa.me ONLY when the user taps (success modal or fee-history button).
+// Same missing/invalid-phone warning as sendFeeReminder; nothing auto-sends.
+function sendFeeReceiptWhatsApp(feeId, amountPaid){
+  const f = DB.fees.find(x=>String(x.id)===String(feeId));
+  if(!f){ toast('Fee record not found'); return; }
+  const stu = DB.students.find(s=>String(s.id)===String(f.studentId));
+  if(!stu){ toast('Student not found'); return; }
+  const number = toWhatsAppNumber(stu.phone);
+  if(!number){ toast('⚠️ No valid parent phone number for '+stu.name+' — add one in the student record first.'); return; }
+  const message = feeReceiptMessage(f, stu, amountPaid);
+  window.open('https://wa.me/'+number+'?text='+encodeURIComponent(message), '_blank');
+}
+// Success state after Collect Fee records a payment: shows what was recorded
+// and offers the WhatsApp receipt. Replaces the old success toast (the same
+// recorded-amount text is in the modal). Payment logic is untouched.
+function showFeePaymentSuccess(f, stu, amountPaid){
+  const balance = Math.max(0,(Number(f.amount)||0)-(Number(f.paid)||0));
+  openModal(`
+    <div class="modal-head"><h3>Payment recorded ✓</h3><button class="close-x" onclick="closeModal()">✕</button></div>
+    <div class="modal-body">
+      <p style="font-size:14px;line-height:1.7;margin:0;">Payment of <b>${fmt(amountPaid)}</b> recorded for <b>${escapeHtml(stu.name)}</b> (Class ${escapeHtml(stu.cls)}-${escapeHtml(stu.sec)}, Roll ${escapeHtml(stu.roll)}) for <b>${escapeHtml(f.month)}</b>.${balance>0?' '+fmt(balance)+' still due for '+escapeHtml(f.month)+'.':' '+escapeHtml(f.month)+' is now fully paid.'}</p>
+    </div>
+    <div class="modal-foot"><button class="btn btn-ghost" onclick="closeModal()">Done</button><button class="btn btn-gold" id="feeReceiptWaBtn" style="width:auto;" onclick="sendFeeReceiptWhatsApp('${f.id}', ${Number(amountPaid)||0})">Send receipt on WhatsApp</button></div>
+  `);
 }
 
 function openAddMaterialCharge(){
@@ -5185,7 +5718,7 @@ RENDER.staff = function(){
           <td><input type="text" inputmode="decimal" id="payDed_${s.id}" value="${escapeHtml(pr?pr.deductions:0)}" style="width:90px;border:1px solid var(--line);border-radius:6px;padding:6px 8px;" ${pr?'disabled':''} onchange="updatePayNet('${s.id}')"></td>
           <td class="tabular" id="payNet_${s.id}" style="font-weight:700;">${fmt(pr?pr.net:(Number(s.salary)||0))}</td>
           <td>${pr?`<span class="badge success">Paid ${friendlyDate(pr.paidDate)}</span>`:'<span class="badge warn">Unpaid</span>'}</td>
-          <td>${pr?`<button class="btn btn-ghost btn-sm" onclick="generatePayslip('${s.id}','${payMonth}')">Payslip</button>`:`<button class="btn btn-gold btn-sm" onclick="markSalaryPaid('${s.id}')">Mark Paid</button>`}</td>
+          <td>${pr?`<button class="btn btn-ghost btn-sm" onclick="generatePayslip('${s.id}','${payMonth}')">Payslip</button> <button class="btn btn-ghost btn-sm" onclick="sendPayslipWhatsApp('${s.id}','${payMonth}')">WhatsApp</button>`:`<button class="btn btn-gold btn-sm" onclick="markSalaryPaid('${s.id}')">Mark Paid</button>`}</td>
         </tr>`;
       }).join('')}
     </tbody>
@@ -5456,6 +5989,27 @@ function generatePayslip(id, month){
   const html = buildSimpleLetterheadHTML('Salary Slip', s.name, meta, body);
   genericDownloadPDF(html, 'payslip-'+s.name.replace(/\s+/g,'-')+'-'+monthName.replace(/\s+/g,'-')+'.pdf');
 }
+// v2.6 (Feature 3): payslip on WhatsApp. The message carries ONLY stored
+// payrun values — basic, allowances, deductions, net, paid date — plus
+// staff name, pay month and school name. Nothing is invented: a missing
+// allowances/deductions value renders honestly as Rs 0. Opens wa.me on
+// tap only; nothing auto-sends. A missing/invalid phone is refused with a
+// toast (same toWhatsAppNumber() + warning style as sendFeeReminder),
+// never wa.me/92. No payslip for the month → toast, no message, no wa.me.
+function payslipWhatsAppText(pr, s, monthName){
+  return `Hello ${s.name},\n\nHere is your salary slip from *${DB.settings.schoolName}* for ${monthName}:\n\nBasic Pay: ${fmt(Number(pr.basic)||0)}\nAllowances: ${fmt(Number(pr.allowances)||0)}\nDeductions: ${fmt(Number(pr.deductions)||0)}\nNet Pay: ${fmt(Number(pr.net)||0)}\nPaid On: ${friendlyDate(pr.paidDate)}\n\nThis is a system-generated payslip.`;
+}
+function sendPayslipWhatsApp(id, month){
+  const s = DB.staff.find(x=>String(x.id)===String(id));
+  if(!s){ toast('Staff member not found'); return; }
+  const monthKey = month || payMonth;
+  const monthName = new Date(monthKey+'-01T00:00:00').toLocaleDateString('en-GB',{month:'long',year:'numeric'});
+  const pr = (DB.payruns||[]).find(p=>String(p.staffId)===String(id) && p.month===monthKey);
+  if(!pr){ toast('No payslip has been generated for '+s.name+' for '+monthName+' yet — mark the salary paid first.'); return; }
+  const number = toWhatsAppNumber(s.phone);
+  if(!number){ toast('⚠️ No valid phone number for '+s.name+' — add one in the staff record first.'); return; }
+  window.open('https://wa.me/'+number+'?text='+encodeURIComponent(payslipWhatsAppText(pr, s, monthName)), '_blank');
+}
 async function deleteStaff(id){ if(!confirm('Delete this staff member? You can restore them later from Trash in Settings.')) return; const ok = await apiRemove('staff', id); if(!ok) return; DB.staff = DB.staff.filter(s=>String(s.id)!==String(id)); RENDER.staff(); saveDB(); toast('Staff record removed'); }
 let sfPhotoData = null;
 let editingStaffId = null;
@@ -5608,6 +6162,31 @@ async function confirmIssueBook(id){
   if(ok){ b.issued = (b.issued||0)+1; }
   closeModal(); RENDER.library(); saveDB(); toast('Book issued: '+b.title);
 }
+// ---- v2.7 (Feature 4): library fine actually collected ----
+// A late return already calculates a fine (Rs 10/day — see returnBook) but
+// the fine used to die in a toast: it never became a fee due. Record it as
+// a fee record in DB.fees — the same collection tuition bills and payments
+// already use — so studentDues() picks it up, the Fees page shows it as its
+// own line and the normal Collect Fee flow can pay it down. Idempotency:
+// one fine record per loan, keyed by loanId — re-processing the same return
+// finds the existing record and records nothing new. The month label is NOT
+// a real month ('Library fine — …'), so bill generation, arrears and
+// challans — which all match on real month labels — never mistake it for a
+// tuition bill. The return date in the label keeps two fines for the same
+// book title distinct, and traces the fine to the return.
+async function recordLibraryFine(loan, book, fine, returnDate){
+  if(!loan || !fine || fine<=0) return null;
+  const existing = (DB.fees||[]).find(f=>f.kind==='library-fine' && String(f.loanId)===String(loan.id));
+  if(existing) return existing;
+  const title = book ? book.title : 'Unknown book';
+  const payload = { studentId: loan.studentId, month: 'Library fine — '+title+' (returned '+returnDate+')',
+    amount: fine, paid: 0, date: returnDate, dueDate: returnDate, method: '',
+    kind: 'library-fine', loanId: loan.id };
+  const row = await apiCreate('fees', payload);
+  if(!row) return null;
+  DB.fees.push(row);
+  return row;
+}
 async function returnBook(loanId){
   const l = (DB.bookloans||[]).find(x=>String(x.id)===String(loanId));
   if(!l || l.returnDate) return;
@@ -5622,8 +6201,13 @@ async function returnBook(loanId){
     const ok2 = await apiUpdate('library', b.id, {issued: Math.max(0,(b.issued||0)-1)});
     if(ok2) b.issued = Math.max(0,(b.issued||0)-1);
   }
+  // v2.7 (Feature 4): the fine above is now a fee due on the student, not
+  // just a toast. recordLibraryFine is idempotent (keyed by loan id) and
+  // records nothing for an on-time return.
+  let fineRecorded = true;
+  if(fine>0) fineRecorded = !!(await recordLibraryFine(l, b, fine, today));
   RENDER.library(); saveDB();
-  toast(fine>0 ? 'Book returned — '+overdueDays+' days late, fine '+fmt(fine) : 'Book returned ✓');
+  toast(fine>0 ? 'Book returned — '+overdueDays+' days late, fine '+fmt(fine)+(fineRecorded?' — added to dues':' — ⚠️ could not be added to dues, record it manually') : 'Book returned ✓');
 }
 async function deleteBook(id){
   const active = (DB.bookloans||[]).some(l=>String(l.bookId)===String(id) && !l.returnDate);
@@ -6368,6 +6952,34 @@ function exportResultsCSV(){
   if(!repExam){ toast('No saved marks yet'); return; }
   exportCSV(classResultRows(repClass, repExam).map(r=>({position:r.position, name:r.st.name, roll:r.st.roll, obtained:r.marks.length?r.obt:'', total:r.marks.length?r.tot:'', percentage:r.marks.length?r.pct:'', grade:r.marks.length?r.grade:''})), 'results-class-'+repClass+'-'+String(repExam).replace(/\s+/g,'-'));
 }
+// Bulk print of INDIVIDUAL result cards for a class+exam (v2.7, Feature 1).
+// Reuses the single-card layout (rcBuildLetterheadHTML) driven by the same
+// loadSavedMarks()/rcTotals() path the result-card builder uses — no new
+// card design, no invented marks. Only students with at least one saved
+// mark for the exam are included; the rest are counted as skipped.
+// Unentered subjects stay "—" via rcHasMarks, exactly as the single card
+// does (v2.3, P1-3). One card per printed page (page-break between cards).
+function printBulkResultCards(){
+  if(!repClass || !repExam){ toast('Select a class and an exam first'); return; }
+  const rows = classResultRows(repClass, repExam);
+  const included = rows.filter(r=>r.marks.length);
+  const skipped = rows.length - included.length;
+  if(!included.length){ toast('No saved marks for Class '+repClass+' in '+repExam+' — nothing to print'); return; }
+  // Build each card through the SAME single-card path the builder uses:
+  // temporarily point rcState at that student+exam, load their saved marks,
+  // then restore the builder's own state untouched afterwards.
+  const prevRcState = rcState;
+  const cards = included.map(r=>{
+    rcState = { studentId: r.st.id, examId: null, examName: repExam, subjects: defaultRcSubjects() };
+    loadSavedMarks();
+    const t = rcTotals();
+    return rcBuildLetterheadHTML(r.st, t.totalObtained, t.totalPossible, t.pct, t.overall);
+  });
+  rcState = prevRcState;
+  const html = cards.map((c,i)=>`<div style="page-break-inside:avoid;break-inside:avoid;${i<cards.length-1?'page-break-after:always;break-after:page;':''}">${c}</div>`).join('');
+  genericPrint(html, 'Result Cards — '+repExam+' — Class '+repClass);
+  toast('Printing '+included.length+' result card'+(included.length===1?'':'s')+' for Class '+repClass+(skipped?' — '+skipped+' student'+(skipped===1?'':'s')+' skipped (no saved marks)':'')+' ✓');
+}
 RENDER.reports = function(){
   const repExamNames = [...new Set([...DB.exams.map(e=>e.name), ...savedExamNames()])];
   if(!repClass || !DB.classes.includes(repClass)) repClass = DB.classes[0] || '';
@@ -6440,7 +7052,7 @@ RENDER.reports = function(){
     </tbody>
   </table></div>
 
-  <div class="toolbar" style="margin-top:26px;"><h2 style="margin:0;font-family:'Fraunces';font-size:18px;color:var(--ink);">Results by Class</h2><div class="spacer"></div><button class="btn btn-ghost btn-sm" onclick="printResultsReport()">${icon('print')} Print</button> <button class="btn btn-ghost btn-sm" onclick="exportResultsCSV()">${icon('download')} CSV</button></div>
+  <div class="toolbar" style="margin-top:26px;"><h2 style="margin:0;font-family:'Fraunces';font-size:18px;color:var(--ink);">Results by Class</h2><div class="spacer"></div><button class="btn btn-ghost btn-sm" onclick="printResultsReport()">${icon('print')} Print</button> <button class="btn btn-ghost btn-sm" onclick="exportResultsCSV()">${icon('download')} CSV</button>${repClass && repExam ? ` <button class="btn btn-ghost btn-sm" onclick="printBulkResultCards()">${icon('print')} Print All Result Cards</button>` : ''}</div>
   ${repExamNames.length ? `
   <div class="toolbar">
     <div class="field"><label>Class</label><select onchange="repClass=this.value;RENDER.reports();">${DB.classes.map(c=>`<option ${c===repClass?'selected':''}>${escapeHtml(c)}</option>`).join('')}</select></div>

@@ -2802,7 +2802,7 @@ RENDER.attendance = function(){
   if(attTab==='unmarked'){ renderUnmarkedView(); return; }
   const isToday = attDate === todayLocalISO();
   // v2.4: which students already had an absent alert sent for the selected
-  // date (all classes) — drives the "Alert sent ✓" mark in the roster below
+  // date (all classes) — drives the "WhatsApp opened ✓" mark in the roster below
   // and in the alerts block. Rebuilt on every render, so it can never go stale.
   const alertSentById = {};
   absentStudentsForDate(attDate).forEach(e=>{ if(e.sentAt) alertSentById[String(e.student.id)] = true; });
@@ -2823,7 +2823,7 @@ RENDER.attendance = function(){
     ${roster.map(s=>`
       <div class="att-row">
         <span class="avatar-sm">${initials(s.name)}</span>
-        <div class="nm">${escapeHtml(s.name)} <span class="tabular" style="color:var(--slate-soft);font-weight:500;font-size:11.5px;">(${escapeHtml(s.roll)})</span>${attState[s.id]==='A'?` <span id="attAlertSent-${s.id}">${alertSentById[String(s.id)]?'<span class="badge success">Alert sent ✓</span>':''}</span>`:''}</div>
+        <div class="nm">${escapeHtml(s.name)} <span class="tabular" style="color:var(--slate-soft);font-weight:500;font-size:11.5px;">(${escapeHtml(s.roll)})</span>${attState[s.id]==='A'?` <span id="attAlertSent-${s.id}">${alertSentById[String(s.id)]?'<span class="badge success">WhatsApp opened ✓</span>':''}</span>`:''}</div>
         <div class="att-opts">
           <button class="att-opt P ${attMarked[s.id]&&attState[s.id]==='P'?'on':''}" onclick="setAtt('${s.id}','P')">P</button>
           <button class="att-opt A ${attMarked[s.id]&&attState[s.id]==='A'?'on':''}" onclick="setAtt('${s.id}','A')">A</button>
@@ -3047,7 +3047,7 @@ function absentAlertsHTML(){
     const s = e.student;
     const number = toWhatsAppNumber(s.phone);
     const action = e.sentAt
-      ? '<span class="badge success">Alert sent ✓</span>'
+      ? '<span class="badge success">WhatsApp opened ✓</span>'
       : number
         ? `<button class="btn btn-gold btn-sm" onclick="sendAbsentAlert('${s.id}','${attDate}')">Send on WhatsApp</button>`
         : '<span style="color:var(--slate-soft);font-size:12px;">—</span>';
@@ -3090,13 +3090,13 @@ async function sendAbsentAlert(studentId, dateKey){
     await apiUpdate('attendance', row.id, { alertsSent: row.alertsSent });
   }
   saveDB();
-  // Flip the button to "Alert sent ✓" in place — no full re-render, so
+  // Flip the button to "WhatsApp opened ✓" in place — no full re-render, so
   // unsaved marks the teacher is still working on are never wiped.
   const cell = document.getElementById('absAlert-'+s.id);
-  if(cell) cell.innerHTML = '<span class="badge success">Alert sent ✓</span>';
+  if(cell) cell.innerHTML = '<span class="badge success">WhatsApp opened ✓</span>';
   const markEl = document.getElementById('attAlertSent-'+s.id);
-  if(markEl) markEl.innerHTML = '<span class="badge success">Alert sent ✓</span>';
-  toast('WhatsApp opened for '+s.name+' — alert marked as sent ✓');
+  if(markEl) markEl.innerHTML = '<span class="badge success">WhatsApp opened ✓</span>';
+  toast('WhatsApp opened for '+s.name+' ✓');
 }
 
 /* ---------------- EXAMS ---------------- */
@@ -3254,7 +3254,15 @@ function certificateHTML(cert){
   </table>`;
   let body = '';
   if(cert.type === 'leaving'){
-    body = `<p style="font-size:14px;line-height:2;">This is to certify that <b>${escapeHtml(name)}</b>, ${p.child} of <b>${escapeHtml(father)}</b>, ${verb} a student of this school. ${p.subj} was admitted on <b>${escapeHtml(friendlyDate(cert.joinDate))}</b> and attended <b>${escapeHtml(clsLine)}</b> (last class attended). ${p.subj} left the school on <b>${escapeHtml(friendlyDate(cert.leavingDate))}</b>.</p>
+    // Truthful departure wording (v2.4.1): the snapshot's studentStatus is
+    // the state at issue time. A student who had left gets "left the school
+    // on …"; a student still Active gets "is due to leave …" — never a
+    // completed departure for someone still enrolled. `was`/`verb` above
+    // follow the same rule ("was/is a student").
+    const leftSentence = was
+      ? `${p.subj} left the school on <b>${escapeHtml(friendlyDate(cert.leavingDate))}</b>.`
+      : `${p.subj} is due to leave the school on <b>${escapeHtml(friendlyDate(cert.leavingDate))}</b>.`;
+    body = `<p style="font-size:14px;line-height:2;">This is to certify that <b>${escapeHtml(name)}</b>, ${p.child} of <b>${escapeHtml(father)}</b>, ${verb} a student of this school. ${p.subj} was admitted on <b>${escapeHtml(friendlyDate(cert.joinDate))}</b> and attended <b>${escapeHtml(clsLine)}</b> (last class attended). ${leftSentence}</p>
     <p style="font-size:14px;line-height:2;">Reason for leaving: <b>${escapeHtml(cert.reason || '—')}</b></p>
     <p style="font-size:14px;line-height:2;">Conduct and character during ${p.poss.toLowerCase()} stay at the school: <b>${escapeHtml(cert.conduct || '—')}</b></p>`;
   } else if(cert.type === 'bonafide'){
@@ -3340,11 +3348,13 @@ function openIssueCertificate(type){
       <div class="field"><label>Date of Leaving</label><input type="date" id="certLeavingDate" value="${todayLocalISO()}"></div>
       <div class="field"><label>Reason for Leaving</label><input id="certReason" placeholder="e.g. Family moved to another city" autocomplete="off"></div>
       <div class="field"><label>Conduct / Character Note</label><input id="certConduct" placeholder="e.g. Good conduct and character throughout the stay" autocomplete="off"></div>
-      <label style="display:flex;gap:8px;align-items:flex-start;font-size:13px;line-height:1.5;margin-top:4px;"><input type="checkbox" id="certMarkLeft" style="margin-top:3px;"> Also mark this student as <b>Left</b> in the school register (you will be asked to confirm before anything changes)</label>` : ''}
+      <label style="display:flex;gap:8px;align-items:flex-start;font-size:13px;line-height:1.5;margin-top:4px;"><input type="checkbox" id="certMarkLeft" checked onchange="certMarkLeftWarn()" style="margin-top:3px;"> Also mark this student as <b>Left</b> in the school register (you will be asked to confirm before anything changes)</label>
+      <div id="certLeftUncheckedWarn" style="display:none;font-size:12.5px;color:var(--danger);line-height:1.6;margin-top:6px;">⚠️ If this box is left unticked, the certificate will state that the student is due to leave on the date entered above, and the student will remain Active in the school register.</div>` : ''}
       ${type==='character' ? `<div class="field"><label>Conduct Note</label><input id="certConduct" placeholder="e.g. Good conduct and character" autocomplete="off"></div>` : ''}
-      <div style="display:flex;gap:8px;justify-content:flex-end;margin-top:14px;"><button class="btn btn-ghost" onclick="closeModal()">Cancel</button><button class="btn btn-gold" onclick="submitIssueCertificate('${type}')">Issue Certificate</button></div>
+      <div style="display:flex;gap:8px;justify-content:flex-end;margin-top:14px;"><button class="btn btn-ghost" onclick="closeModal()">Cancel</button><button class="btn btn-gold" id="certIssueBtn" onclick="submitIssueCertificate('${type}')">Issue Certificate</button></div>
     </div>`);
   certStudentWarn(type);
+  certMarkLeftWarn();
 }
 // Live warning under the student picker: a Bonafide Certificate cannot
 // go to a student who has left, and a leaving student is flagged for
@@ -3365,7 +3375,23 @@ function certStudentWarn(type){
     warnEl.style.color = '';
   }
 }
+// SLC modal (v2.4.1): warn when the "mark as Left" box is unticked — the
+// printed certificate will then say the student is DUE to leave (not that
+// they have left), and the student stays Active in the register.
+function certMarkLeftWarn(){
+  const box = document.getElementById('certMarkLeft');
+  const w = document.getElementById('certLeftUncheckedWarn');
+  if(!box || !w) return;
+  w.style.display = box.checked ? 'none' : 'block';
+}
+// Busy guard for the certificate issue flow (v2.4.1) — see
+// submitIssueCertificate below.
+let certIssuing = false;
 async function submitIssueCertificate(type){
+  // Busy guard (v2.4.1): while an issue is in flight the Issue button is
+  // disabled and a second submit is refused, so a double-click cannot
+  // double-issue.
+  if(certIssuing) return;
   const studentId = document.getElementById('certStudent').value;
   const data = { type, studentId };
   if(type==='leaving'){
@@ -3374,22 +3400,42 @@ async function submitIssueCertificate(type){
     data.conduct = document.getElementById('certConduct').value.trim();
   }
   if(type==='character'){ data.conduct = document.getElementById('certConduct').value.trim(); }
+  // Capture the mark-Left intent NOW: the modal closes as soon as the
+  // issue succeeds, so the checkbox is gone by the time the confirm()
+  // runs.
+  const markLeftBox = type==='leaving' ? document.getElementById('certMarkLeft') : null;
+  const markLeftChecked = !!(markLeftBox && markLeftBox.checked);
+  const issueBtn = document.getElementById('certIssueBtn');
+  certIssuing = true;
+  if(issueBtn){ issueBtn.disabled = true; issueBtn.textContent = 'Issuing…'; }
   const row = await issueCertificate(data);
-  if(!row) return; // refused or failed — the toast already explains why
-  // SLC only: the "mark as Left" offer. Nothing changes unless the box
-  // was ticked AND the confirm() is accepted.
-  let leftMsg = '';
-  if(type==='leaving'){
-    const box = document.getElementById('certMarkLeft');
-    if(box && box.checked){
-      const stu = DB.students.find(s=>String(s.id)===String(studentId));
-      if(stu && stu.status!=='Left' && confirm('Mark '+stu.name+' as "Left" in the school register?')){
-        if(await markStudentLeftIfConfirmed(studentId, true)) leftMsg = ' Student marked as Left.';
+  certIssuing = false;
+  if(!row){ // refused or failed — the toast already explains why; the
+    // modal stays open and the button is usable again.
+    if(issueBtn){ issueBtn.disabled = false; issueBtn.textContent = 'Issue Certificate'; }
+    return;
+  }
+  // Success is visible at once: close the modal, refresh the issued list
+  // and toast immediately — BEFORE any confirm() runs.
+  closeModal(); RENDER.exams();
+  toast('Certificate '+row.certNo+' issued ✓.');
+  // SLC only: the "mark as Left" offer, after the success is shown.
+  // Nothing changes unless the box was ticked AND the confirm() is
+  // accepted.
+  if(type==='leaving' && markLeftChecked){
+    const stu = DB.students.find(s=>String(s.id)===String(studentId));
+    if(stu && stu.status!=='Left' && confirm('Mark '+stu.name+' as "Left" in the school register?')){
+      if(await markStudentLeftIfConfirmed(studentId, true)){
+        // The snapshot was taken BEFORE the student was marked Left, so
+        // update it to the final state — a later re-print must agree with
+        // the register (v2.4.1).
+        const ok = await apiUpdate('certificates', row.id, {studentStatus:'Left'});
+        if(ok){ row.studentStatus = 'Left'; if(!cloudMode) saveDB(); }
+        RENDER.exams();
+        if(ok) toast('Certificate '+row.certNo+' issued ✓. Student marked as Left.');
       }
     }
   }
-  closeModal(); RENDER.exams();
-  toast('Certificate '+row.certNo+' issued ✓.'+leftMsg);
 }
 async function deleteCertificate(certId){
   const cert = (DB.certificates||[]).find(c=>String(c.id)===String(certId));
@@ -4930,6 +4976,14 @@ async function deleteMaterialCharge(id){ if(!confirm('Delete this material charg
 let payMonth = new Date().toISOString().slice(0,7);
 RENDER.staff = function(){
   const todayKey = todayLocalISO();
+  // v2.4.1: ids with a SAVED staff-attendance mark for today, rebuilt on
+  // every render — the P/A/L highlight reflects ONLY these, never the 'P'
+  // default (same pattern as the v2.4 student attMarked fix). Ids tapped
+  // this session are re-added from staffAttState (not yet saved) and by
+  // setStaffAtt, so a tapped mark keeps its highlight until saved.
+  staffAttMarked = {};
+  (DB.staffAttendance||[]).forEach(r=>{ if(r.date===todayKey && ['P','A','L'].includes(r.status)) staffAttMarked[String(r.staffId)] = true; });
+  Object.keys(staffAttState).forEach(id=>{ staffAttMarked[id] = true; });
   const monthPayruns = (DB.payruns||[]).filter(p=>p.month===payMonth);
   content().innerHTML = `
   <div class="section-title">Staff &amp; Payroll</div>
@@ -4963,9 +5017,9 @@ RENDER.staff = function(){
       const v = rec ? rec.status : 'P';
       return `<div class="att-row"><span class="avatar-sm">${initials(s.name)}</span><div class="nm">${escapeHtml(s.name)} <span style="color:var(--slate-soft);font-weight:500;font-size:11.5px;">(${escapeHtml(s.role)})</span></div>
       <div class="att-opts">
-        <button class="att-opt P ${v==='P'?'on':''}" onclick="setStaffAtt('${s.id}','P',this)">P</button>
-        <button class="att-opt A ${v==='A'?'on':''}" onclick="setStaffAtt('${s.id}','A',this)">A</button>
-        <button class="att-opt L ${v==='L'?'on':''}" onclick="setStaffAtt('${s.id}','L',this)">L</button>
+        <button class="att-opt P ${staffAttMarked[s.id]&&v==='P'?'on':''}" onclick="setStaffAtt('${s.id}','P',this)">P</button>
+        <button class="att-opt A ${staffAttMarked[s.id]&&v==='A'?'on':''}" onclick="setStaffAtt('${s.id}','A',this)">A</button>
+        <button class="att-opt L ${staffAttMarked[s.id]&&v==='L'?'on':''}" onclick="setStaffAtt('${s.id}','L',this)">L</button>
       </div></div>`;
     }).join('') || '<div style="color:var(--slate-soft);padding:10px 0;">No staff yet.</div>'}
   </div>
@@ -5206,6 +5260,7 @@ async function markSalaryPaid(id){
   toast('Salary marked paid for '+s.name+' ('+payMonth+') ✓');
 }
 let staffAttState = {};
+let staffAttMarked = {}; // v2.4.1: ids with a SAVED staff mark for today (or one tapped this session) — the P/A/L highlight reflects ONLY these, never the 'P' default
 // One-line state of today's staff marking (v2.3, P1-6): the section used to
 // show the P/A/L buttons with no counts at all, so it looked like nothing
 // was recorded. Saved rows live in DB.staffAttendance (synced in cloud
@@ -5219,6 +5274,7 @@ function staffTodaySummaryText(){
 }
 function setStaffAtt(id, val, btn){
   staffAttState[id] = val;
+  staffAttMarked[id] = true; // v2.4.1: a tapped mark is a real mark — highlight it
   const row = btn.closest('.att-row');
   row.querySelectorAll('.att-opt').forEach(b=>b.classList.toggle('on', b.textContent.trim()===val));
 }

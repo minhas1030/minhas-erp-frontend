@@ -531,12 +531,15 @@ const DB = {
   gradeScale:'school',
   parentUrdu:false,
   results:[],
+  certificates:[],
   payruns:[],
+  leaves:[],
   bookloans:[],
   staffAttendance:[],
   feeStructure:[],
   paymentDetails:{bankAccount:'', easypaisa:'', jazzcash:''},
   rollCounter:1025,
+  certCounter:0,
   attendance:[],
   students:[
     {id:1,name:'Iqra Batool',roll:'MA-1001',cls:'1',sec:'C',gender:'F',parent:'Sheikh Malik',phone:'0309-3871230',dues:18000,status:'Active',age:5,photo:null,monthlyFee:4500,joinDate:'2025-04-01'},
@@ -765,6 +768,7 @@ const DB = {
 let currentView = 'dashboard';
 let editingAttClass = '8';
 let attState = {};
+let attMarked = {}; // v2.4: ids with a SAVED mark (or one tapped this session) — the P/A/L highlight reflects ONLY these, never the 'P' default
 
 /* ---------- PERSISTENCE (window.storage with localStorage fallback for standalone deploys) ---------- */
 const STORAGE_KEY = 'minhas-erp-db-v1';
@@ -799,7 +803,7 @@ async function saveDB(){
 // parentUrdu is deliberately NOT in this list: it is a per-device, per-user
 // display preference, not a school setting — it stays in the local snapshot
 // only, so one parent switching to Urdu never flips it for the whole school.
-const SYNCED_SETTINGS_KEYS = ['feeStructure','staffAttendance','sections','academicYear','gradeScale','paymentDetails','setupDone','rollCounter','classes'];
+const SYNCED_SETTINGS_KEYS = ['feeStructure','staffAttendance','sections','academicYear','gradeScale','paymentDetails','setupDone','rollCounter','certCounter','classes'];
 const LOCAL_ONLY_KEYS = ['parentUrdu'];
 let cloudSettingsId = null; // id of this school's settings record (null until first save)
 // Upsert this school's settings record in cloud mode. Returns true when the
@@ -1094,8 +1098,8 @@ async function loadFromAPI(){
   // Parents never fetch payruns (backend returns 403) or settings (they do
   // not need the fee structure) — skipping them here keeps a 403 from ever
   // looking like a failed load for a parent login.
-  const allEndpoints = ['students','staff','fees','expenses','attendance','homework','notices','events','complaints','admissions','library','transport','exams','registrations','materialcharges','timetables','results','payruns','bookloans'];
-  const allDbKeys =    ['students','staff','fees','expenses','attendance','homework','notices','events','complaints','admissions','library','transport','exams','registrations','materialCharges','timetables','results','payruns','bookloans'];
+  const allEndpoints = ['students','staff','fees','expenses','attendance','homework','notices','events','complaints','admissions','library','transport','exams','registrations','materialcharges','timetables','results','payruns','bookloans','certificates','leaves'];
+  const allDbKeys =    ['students','staff','fees','expenses','attendance','homework','notices','events','complaints','admissions','library','transport','exams','registrations','materialCharges','timetables','results','payruns','bookloans','certificates','leaves'];
   // v2.3 (P1-4): never render stale data. The in-memory DB starts life as
   // the built-in demo school ("Minhas Academy"); if a collection fetch
   // fails below, the old code left that demo data in place and the app
@@ -1103,7 +1107,7 @@ async function loadFromAPI(){
   // collection to empty first — a failed load then shows nothing for that
   // collection (plus the warning toast), never another school's data.
   allDbKeys.forEach(k=>{ DB[k] = []; });
-  const endpoints = DB.user.role==='Parent' ? allEndpoints.filter(e=>e!=='payruns') : allEndpoints;
+  const endpoints = DB.user.role==='Parent' ? allEndpoints.filter(e=>e!=='payruns' && e!=='leaves') : allEndpoints;
   const dbKeys = endpoints.map(e=>allDbKeys[allEndpoints.indexOf(e)]);
 
   const results = await Promise.allSettled(endpoints.map(e => apiFetch('/'+e)));
@@ -1510,6 +1514,32 @@ function nextRollNumber(){
   while(used.has('MA-'+n)) n++;
   DB.rollCounter = Math.max(DB.rollCounter||0, n);
   return 'MA-'+n;
+}
+// Certificate numbers (v2.4): unique and sequential per school
+// (CERT-0001, CERT-0002, …) — same max-suffix+1 pattern as
+// nextRollNumber(), and never reused after a delete/restore. The
+// monotonic DB.certCounter survives deletes (a deleted certificate's
+// number stays spent); the demo trash is scanned too, so a trashed
+// certificate's number cannot come back either. In cloud mode the
+// counter syncs with the school settings record (SYNCED_SETTINGS_KEYS),
+// and the backend also enforces uniqueness on certNo (409).
+function nextCertNumber(){
+  let max = DB.certCounter || 0;
+  (DB.certificates||[]).forEach(c=>{
+    const m = String(c.certNo||'').match(/(\d+)\s*$/);
+    if(m) max = Math.max(max, parseInt(m[1],10));
+  });
+  (DB.trash||[]).forEach(t=>{
+    if(t.collection==='certificates' && t.row){
+      const m = String(t.row.certNo||'').match(/(\d+)\s*$/);
+      if(m) max = Math.max(max, parseInt(m[1],10));
+    }
+  });
+  let n = max + 1;
+  const used = new Set((DB.certificates||[]).map(c=>String(c.certNo||'')));
+  while(used.has('CERT-'+String(n).padStart(4,'0'))) n++;
+  DB.certCounter = Math.max(DB.certCounter||0, n);
+  return 'CERT-'+String(n).padStart(4,'0');
 }
 function monthKeyOf(dateStr){
   if(!dateStr) return '';
@@ -2241,7 +2271,7 @@ function startEmptySchool(){
   // server. A cloud school's records can only be removed in the database.
   if(cloudMode){ toast('Start Empty is a demo-only tool — it cannot clear a cloud school. To remove a cloud school, delete its records in the database.'); return; }
   const keepName = DB.settings.schoolName;
-  ['students','staff','fees','expenses','attendance','homework','notices','events','complaints','admissions','library','transport','exams','registrations','materialCharges','timetables','results','payruns','bookloans','staffAttendance','feeStructure','trash'].forEach(k=>{ DB[k] = []; });
+  ['students','staff','fees','expenses','attendance','homework','notices','events','complaints','admissions','library','transport','exams','registrations','materialCharges','timetables','results','payruns','bookloans','certificates','leaves','staffAttendance','feeStructure','trash'].forEach(k=>{ DB[k] = []; });
   DB.classes = ['Nursery','1','2','3','4','5','6','7','8','9','10'];
   DB.sections = ['A','B','C'];
   DB.academicYear = '2026-27';
@@ -2760,8 +2790,9 @@ RENDER.attendance = function(){
   // attState (history is not rewritten); the list below only offers Active
   // students for new marks.
   attState = {};
+  attMarked = {};
   const attRowsForDay = (DB.attendance||[]).filter(a=>a.date===attDate && a.cls===editingAttClass);
-  attRowsForDay.forEach(a=>{ if(a.records) Object.assign(attState, cleanAttendanceRecords(a.cls, a.records).cleaned); });
+  attRowsForDay.forEach(a=>{ if(a.records){ const c = cleanAttendanceRecords(a.cls, a.records).cleaned; Object.keys(c).forEach(id=>{ attMarked[id]=true; }); Object.assign(attState, c); } });
   // v2.3.1 (P0-B): self-heal — repair the stored row on first load, so the
   // already-polluted live row fixes itself (fire-and-forget; attState above
   // is already clean, so the page is correct even before the PUT lands).
@@ -2770,6 +2801,11 @@ RENDER.attendance = function(){
   if(attTab==='register'){ renderAttendanceRegister(); return; }
   if(attTab==='unmarked'){ renderUnmarkedView(); return; }
   const isToday = attDate === todayLocalISO();
+  // v2.4: which students already had an absent alert sent for the selected
+  // date (all classes) — drives the "Alert sent ✓" mark in the roster below
+  // and in the alerts block. Rebuilt on every render, so it can never go stale.
+  const alertSentById = {};
+  absentStudentsForDate(attDate).forEach(e=>{ if(e.sentAt) alertSentById[String(e.student.id)] = true; });
   content().innerHTML = `
   <div class="section-title">${pt('Mark Attendance')}</div>
   <div class="section-sub">${friendlyDate(attDate)}${isToday?' (today)':' — you are marking/correcting a past date'} · Select a class then mark each student.</div>
@@ -2782,15 +2818,16 @@ RENDER.attendance = function(){
     <div class="spacer"></div>
     <button class="btn btn-gold" onclick="saveAttendance()">${icon('attendance')} Save Attendance</button>
   </div>
+  <div id="absentAlerts">${absentAlertsHTML()}</div>
   <div class="att-list">
     ${roster.map(s=>`
       <div class="att-row">
         <span class="avatar-sm">${initials(s.name)}</span>
-        <div class="nm">${escapeHtml(s.name)} <span class="tabular" style="color:var(--slate-soft);font-weight:500;font-size:11.5px;">(${escapeHtml(s.roll)})</span></div>
+        <div class="nm">${escapeHtml(s.name)} <span class="tabular" style="color:var(--slate-soft);font-weight:500;font-size:11.5px;">(${escapeHtml(s.roll)})</span>${attState[s.id]==='A'?` <span id="attAlertSent-${s.id}">${alertSentById[String(s.id)]?'<span class="badge success">Alert sent ✓</span>':''}</span>`:''}</div>
         <div class="att-opts">
-          <button class="att-opt P ${attState[s.id]==='P'?'on':''}" onclick="setAtt('${s.id}','P')">P</button>
-          <button class="att-opt A ${attState[s.id]==='A'?'on':''}" onclick="setAtt('${s.id}','A')">A</button>
-          <button class="att-opt L ${attState[s.id]==='L'?'on':''}" onclick="setAtt('${s.id}','L')">L</button>
+          <button class="att-opt P ${attMarked[s.id]&&attState[s.id]==='P'?'on':''}" onclick="setAtt('${s.id}','P')">P</button>
+          <button class="att-opt A ${attMarked[s.id]&&attState[s.id]==='A'?'on':''}" onclick="setAtt('${s.id}','A')">A</button>
+          <button class="att-opt L ${attMarked[s.id]&&attState[s.id]==='L'?'on':''}" onclick="setAtt('${s.id}','L')">L</button>
         </div>
       </div>
     `).join('') || `<div style="text-align:center;padding:30px;color:var(--slate-soft);">No students in this class yet.</div>`}
@@ -2836,6 +2873,7 @@ function setAtt(id,val){
   // stale or crafted call must not be able to inject a foreign key.
   if(!studentEnrolledInClass(id, editingAttClass)) return;
   attState[id]=val;
+  attMarked[id]=true; // v2.4: a tapped mark is a real mark — highlight it
   // Update just this row's buttons in place so a 40-student list never loses its scroll position.
   const btns = document.querySelectorAll(`.att-opt[onclick="setAtt('${id}','P')"], .att-opt[onclick="setAtt('${id}','A')"], .att-opt[onclick="setAtt('${id}','L')"]`);
   btns.forEach(b=>{
@@ -2934,7 +2972,131 @@ async function saveAttendance(){
   }
   saveDB();
   toast('Attendance saved for Class '+editingAttClass+' ('+friendlyDate(dateKey)+') ✓');
+  // v2.4: refresh the absent-alerts block in place (no full re-render, so
+  // the teacher's scroll position is kept) — a class just saved may have
+  // added new absent students to the list.
+  const alertsBox = document.getElementById('absentAlerts');
+  if(alertsBox) alertsBox.innerHTML = absentAlertsHTML();
   } finally { saveAttendanceBusy = false; }
+}
+
+/* ---------------- ABSENT ALERTS (v2.4) ----------
+   After attendance is marked for a day, the teacher/admin can send a
+   WhatsApp absent alert to each absent student's guardian. NOTHING is
+   sent automatically: every alert opens only when the user taps its
+   "Send on WhatsApp" button, exactly like the fee-reminder flow
+   (sendFeeReminder). The message is English and carries the student's
+   full name, class + section, roll number, the date and the school name,
+   and goes to the guardian phone on the student record (s.phone) via the
+   shared toWhatsAppNumber() normaliser — a missing/invalid number is
+   refused with a toast, never wa.me/92.
+   Sent state lives on the attendance row itself as
+   alertsSent: {studentId: ISO timestamp}. The backend PUT merges
+   (data || body) and its sanitize hook cleans only `records`, so the
+   field survives saves/heals with NO backend change. Demo mode persists
+   it via saveDB(); cloud mode via apiUpdate('attendance', id,
+   {alertsSent}). Parents never see this (RENDER.attendance routes them
+   to renderParentAttendance, and sendAbsentAlert refuses Parent too). */
+function absentAlertDateText(dateStr){
+  const d = new Date((dateStr||'')+'T00:00:00');
+  if(isNaN(d)) return dateStr||'—';
+  return d.toLocaleDateString('en-GB',{day:'2-digit',month:'long',year:'numeric'});
+}
+function absentAlertText(s, dateStr){
+  const clsLabel = s.sec ? s.cls+'-'+s.sec : s.cls;
+  const school = (DB.settings && DB.settings.schoolName) || '';
+  return 'Dear Parent, this is to inform you that '+s.name+' (Class '+clsLabel+', Roll No. '+s.roll+') was absent from school today, '+absentAlertDateText(dateStr)+'. Kindly contact the school office if you need any assistance.'+(school ? ' — '+school : '');
+}
+// Every student marked Absent on `dateKey`, across ALL classes with a saved
+// row for that date (not just the class currently selected). Statuses come
+// from dedupeAttendanceStatuses (last row wins per student; foreign keys
+// and junk values dropped), so a duplicate row can never list a student
+// who was later marked Present. sentAt is the alertsSent timestamp from
+// any row for that date (null = not sent yet).
+function absentStudentsForDate(dateKey){
+  const map = dedupeAttendanceStatuses((DB.attendance||[]).filter(a=>a.date===dateKey));
+  const sentMap = {};
+  (DB.attendance||[]).filter(a=>a.date===dateKey).forEach(row=>{
+    Object.keys(row.alertsSent||{}).forEach(sid=>{ sentMap[String(sid)] = row.alertsSent[sid]; });
+  });
+  const out = [];
+  Object.keys(map).forEach(k=>{
+    if(map[k]!=='A') return;
+    const sid = k.slice(k.lastIndexOf('|')+1);
+    const s = (DB.students||[]).find(x=>String(x.id)===String(sid));
+    if(!s) return;
+    out.push({ student:s, sentAt: sentMap[String(sid)]||null });
+  });
+  out.sort((a,b)=> String(a.student.cls).localeCompare(String(b.student.cls)) || String(a.student.name).localeCompare(String(b.student.name)));
+  return out;
+}
+// The saved attendance row holding this student's mark for the date
+// (last matching row wins — mirrors the dedupe rule). Null when the day
+// was never saved for the student's class.
+function attendanceRowForStudent(dateKey, s){
+  const rows = (DB.attendance||[]).filter(a=>a.date===dateKey && String(a.cls)===String(s.cls));
+  return rows.length ? rows[rows.length-1] : null;
+}
+// "Send absent alerts" summary block for the selected date (all classes).
+// '' when nobody is absent — the page stays clean on a fully-present day.
+function absentAlertsHTML(){
+  if(DB.user && DB.user.role==='Parent') return '';
+  const list = absentStudentsForDate(attDate);
+  if(!list.length) return '';
+  const rows = list.map(e=>{
+    const s = e.student;
+    const number = toWhatsAppNumber(s.phone);
+    const action = e.sentAt
+      ? '<span class="badge success">Alert sent ✓</span>'
+      : number
+        ? `<button class="btn btn-gold btn-sm" onclick="sendAbsentAlert('${s.id}','${attDate}')">Send on WhatsApp</button>`
+        : '<span style="color:var(--slate-soft);font-size:12px;">—</span>';
+    return `<tr>
+      <td><b>${escapeHtml(s.name)}</b></td>
+      <td>Class ${escapeHtml(s.cls)}${s.sec?'-'+escapeHtml(s.sec):''}</td>
+      <td class="tabular">${escapeHtml(s.roll)}</td>
+      <td class="tabular">${s.phone?escapeHtml(s.phone):'<span style="color:var(--slate-soft);">No phone on record</span>'}</td>
+      <td id="absAlert-${s.id}" style="white-space:nowrap;">${action}</td>
+    </tr>`;
+  }).join('');
+  return `
+  <div class="card" style="margin:12px 0;">
+    <h3 style="margin:0 0 4px;font-family:'Fraunces';font-size:17px;color:var(--ink);">Absent Alerts — ${friendlyDate(attDate)}</h3>
+    <div class="section-sub" style="margin:0 0 10px;">${list.length} student${list.length===1?'':'s'} marked absent today (all classes). Tap "Send on WhatsApp" to open a chat with the parent — nothing is sent automatically.</div>
+    <div class="table-wrap"><table>
+      <thead><tr><th>Student</th><th>Class</th><th>Roll No.</th><th>Guardian Phone</th><th></th></tr></thead>
+      <tbody>${rows}</tbody>
+    </table></div>
+  </div>`;
+}
+async function sendAbsentAlert(studentId, dateKey){
+  if(DB.user && DB.user.role==='Parent'){ toast('Not authorized'); return; }
+  const s = (DB.students||[]).find(x=>String(x.id)===String(studentId));
+  if(!s){ toast('Student not found'); return; }
+  const number = toWhatsAppNumber(s.phone);
+  if(!number){ toast('⚠️ No valid parent phone number for '+s.name+' — add one in the student record first.'); return; }
+  const date = dateKey || attDate || todayLocalISO();
+  const row = attendanceRowForStudent(date, s);
+  if(!row){ toast('No saved attendance for '+s.name+' on '+friendlyDate(date)+' — mark and save attendance first.'); return; }
+  const clean = cleanAttendanceRecords(row.cls, row.records||{}).cleaned;
+  if(clean[String(s.id)]!=='A'){ toast(s.name+' is not marked absent on '+friendlyDate(date)+'.'); return; }
+  // Tap-only send: window.open runs ONLY here, never on render or save.
+  window.open('https://wa.me/'+number+'?text='+encodeURIComponent(absentAlertText(s, date)), '_blank');
+  const sentAt = new Date().toISOString();
+  row.alertsSent = { ...(row.alertsSent||{}), [String(s.id)]: sentAt };
+  if(cloudMode && row.id){
+    // apiUpdate toasts on failure; the local mark stays (the chat was
+    // opened) and the next load re-reads the row from the server.
+    await apiUpdate('attendance', row.id, { alertsSent: row.alertsSent });
+  }
+  saveDB();
+  // Flip the button to "Alert sent ✓" in place — no full re-render, so
+  // unsaved marks the teacher is still working on are never wiped.
+  const cell = document.getElementById('absAlert-'+s.id);
+  if(cell) cell.innerHTML = '<span class="badge success">Alert sent ✓</span>';
+  const markEl = document.getElementById('attAlertSent-'+s.id);
+  if(markEl) markEl.innerHTML = '<span class="badge success">Alert sent ✓</span>';
+  toast('WhatsApp opened for '+s.name+' — alert marked as sent ✓');
 }
 
 /* ---------------- EXAMS ---------------- */
@@ -3030,6 +3192,7 @@ RENDER.exams = function(){
     `).join('') || `<div style="color:var(--slate-soft);padding:10px 4px;">No exams scheduled yet — click "Schedule Exam" above.</div>`}
   </div>
 
+  ${certificatesSectionHTML()}
   <div id="resultBuilderCard"></div>
   `;
   renderResultBuilder();
@@ -3047,6 +3210,232 @@ function printDatesheet(){
     <div style="text-align:center;margin-top:26px;font-size:10.5px;color:#aaa;">${escapeHtml(DB.settings.schoolName)} · ${escapeHtml(DB.settings.contact||'')}</div></div>`;
   genericPrint(html, 'Exam Datesheet');
   toast('Datesheet ready to print ✓');
+}
+
+/* ---------- SCHOOL CERTIFICATES (v2.4) ----------
+   Printable, school-branded certificates built ONLY from existing
+   student data (school name/logo/address from settings; student name,
+   father name, roll, class, admission date). The school certifies only
+   facts from its own records — no accreditation, board affiliation or
+   government registration is claimed anywhere on the certificates.
+   Certificates are stored as snapshots: re-print renders from the
+   stored record, so a certificate never changes if the student record
+   is edited later. Issue/delete are Admin/Teacher-only; Parents see
+   only their own child's certificates (read-only, re-print only) via
+   renderParentExams() — the backend readFilter enforces the same
+   scoping in cloud mode. Works in cloud and demo mode (apiCreate /
+   apiUpdate / apiRemove). */
+const CERT_TYPES = {
+  leaving: 'School Leaving Certificate',
+  bonafide: 'Bonafide Certificate',
+  character: 'Character Certificate'
+};
+function certTypeLabel(type){ return CERT_TYPES[type] || 'Certificate'; }
+function certPronouns(gender){
+  if(gender==='F') return { child:'daughter', subj:'She', poss:'Her' };
+  if(gender==='M') return { child:'son', subj:'He', poss:'His' };
+  return { child:'child', subj:'They', poss:'Their' };
+}
+// Full printable certificate HTML, rendered ONLY from the stored
+// certificate record (snapshot at issue time) + school settings —
+// never from the live student record, so re-print is identical.
+function certificateHTML(cert){
+  const label = certTypeLabel(cert.type);
+  const p = certPronouns(cert.gender);
+  const was = cert.studentStatus && cert.studentStatus !== 'Active';
+  const verb = was ? 'was' : 'is';
+  const clsLine = 'Class ' + (cert.cls || '—') + (cert.sec ? '-' + cert.sec : '');
+  const name = cert.studentName || '—';
+  const father = cert.fatherName || '—';
+  const details = `<table style="width:100%;font-size:13px;border-collapse:collapse;margin-bottom:16px;">
+    <tr><td style="padding:4px 0;color:#777;width:130px;">Student Name</td><td style="font-weight:700;">${escapeHtml(name)}</td><td style="padding:4px 0;color:#777;width:120px;">Roll No.</td><td style="font-weight:700;">${escapeHtml(cert.roll || '—')}</td></tr>
+    <tr><td style="padding:4px 0;color:#777;">Class</td><td style="font-weight:700;">${escapeHtml(clsLine)}</td><td style="padding:4px 0;color:#777;">Date of Admission</td><td style="font-weight:700;">${escapeHtml(friendlyDate(cert.joinDate))}</td></tr>
+    <tr><td style="padding:4px 0;color:#777;">Certificate No.</td><td style="font-weight:700;">${escapeHtml(cert.certNo || '—')}</td><td style="padding:4px 0;color:#777;">Date of Issue</td><td style="font-weight:700;">${escapeHtml(friendlyDate(cert.issueDate))}</td></tr>
+  </table>`;
+  let body = '';
+  if(cert.type === 'leaving'){
+    body = `<p style="font-size:14px;line-height:2;">This is to certify that <b>${escapeHtml(name)}</b>, ${p.child} of <b>${escapeHtml(father)}</b>, ${verb} a student of this school. ${p.subj} was admitted on <b>${escapeHtml(friendlyDate(cert.joinDate))}</b> and attended <b>${escapeHtml(clsLine)}</b> (last class attended). ${p.subj} left the school on <b>${escapeHtml(friendlyDate(cert.leavingDate))}</b>.</p>
+    <p style="font-size:14px;line-height:2;">Reason for leaving: <b>${escapeHtml(cert.reason || '—')}</b></p>
+    <p style="font-size:14px;line-height:2;">Conduct and character during ${p.poss.toLowerCase()} stay at the school: <b>${escapeHtml(cert.conduct || '—')}</b></p>`;
+  } else if(cert.type === 'bonafide'){
+    body = `<p style="font-size:14px;line-height:2;">This is to certify that <b>${escapeHtml(name)}</b>, ${p.child} of <b>${escapeHtml(father)}</b>, is a student of this school, studying in <b>${escapeHtml(clsLine)}</b>, Roll No. <b>${escapeHtml(cert.roll || '—')}</b>. ${p.subj} was admitted on <b>${escapeHtml(friendlyDate(cert.joinDate))}</b>. This certificate is issued on the request of the guardian.</p>`;
+  } else { // character
+    body = `<p style="font-size:14px;line-height:2;">This is to certify that <b>${escapeHtml(name)}</b>, ${p.child} of <b>${escapeHtml(father)}</b>, ${verb} a student of this school in <b>${escapeHtml(clsLine)}</b>, Roll No. <b>${escapeHtml(cert.roll || '—')}</b>.</p>
+    <p style="font-size:14px;line-height:2;">Conduct and character: <b>${escapeHtml(cert.conduct || '—')}</b></p>`;
+  }
+  return `<div style="padding:34px;font-family:Arial,sans-serif;color:#222;background:#fff;">${feeDocHeadHTML(label)}${details}${body}
+    <div style="display:flex;justify-content:flex-end;margin-top:56px;font-size:12px;color:#555;"><div style="text-align:center;width:180px;"><div style="border-top:1px solid #999;padding-top:6px;">Principal</div></div></div>
+    <div style="text-align:center;margin-top:26px;font-size:10.5px;color:#aaa;">${escapeHtml(DB.settings.schoolName)} · ${escapeHtml(DB.settings.contact||'')}</div></div>`;
+}
+function printCertificate(certId){
+  const cert = (DB.certificates||[]).find(c=>String(c.id)===String(certId));
+  if(!cert){ toast('Certificate not found'); return; }
+  genericPrint(certificateHTML(cert), certTypeLabel(cert.type)+' — '+cert.studentName);
+  toast('Certificate ready to print ✓');
+}
+// Issues a certificate record. Returns the stored row, or null when
+// refused. A Bonafide Certificate is REFUSED for a student whose status
+// is "Left" — a student who has left must not get a fresh certificate
+// saying they are currently enrolled.
+async function issueCertificate(data){
+  const stu = DB.students.find(s=>String(s.id)===String(data.studentId));
+  if(!stu){ toast('Student not found'); return null; }
+  if(data.type==='bonafide' && stu.status==='Left'){
+    toast('⚠️ '+stu.name+' has left the school — a Bonafide Certificate (currently enrolled) cannot be issued.');
+    return null;
+  }
+  if(data.type==='leaving' && !data.leavingDate){ toast('Please enter the date of leaving.'); return null; }
+  if(data.type==='leaving' && !data.reason){ toast('Please enter the reason for leaving.'); return null; }
+  if(data.type==='leaving' && !data.conduct){ toast('Please enter the conduct / character note.'); return null; }
+  if(data.type==='character' && !data.conduct){ toast('Please enter the conduct note.'); return null; }
+  const rec = {
+    type: data.type,
+    certNo: nextCertNumber(),
+    studentId: stu.id,
+    studentName: stu.name,
+    fatherName: stu.parent || '—',
+    roll: stu.roll || '—',
+    cls: stu.cls || '—',
+    sec: stu.sec || '',
+    gender: stu.gender || '',
+    joinDate: stu.joinDate || '',
+    studentStatus: stu.status || 'Active',
+    issueDate: todayLocalISO(),
+    leavingDate: data.leavingDate || '',
+    reason: data.reason || '',
+    conduct: data.conduct || ''
+  };
+  const row = await apiCreate('certificates', rec);
+  if(!row) return null;
+  DB.certificates.push(row);
+  if(!cloudMode) saveDB();
+  // Persist the spent certificate number with the school settings, so a
+  // number is never reused even after the certificate is deleted.
+  await saveCloudSettings();
+  return row;
+}
+// Marks a student as "Left" — ONLY ever called with an explicit
+// confirmation from the issuer (the confirm() in the SLC modal, which
+// only runs when the "mark as Left" box was ticked). Passing false (or
+// nothing) never changes anything.
+async function markStudentLeftIfConfirmed(studentId, confirmed){
+  if(!confirmed) return false;
+  const stu = DB.students.find(s=>String(s.id)===String(studentId));
+  if(!stu || stu.status==='Left') return false;
+  const ok = await apiUpdate('students', stu.id, {status:'Left'});
+  if(ok){ stu.status = 'Left'; if(!cloudMode) saveDB(); return true; }
+  return false;
+}
+function openIssueCertificate(type){
+  if(DB.user.role==='Parent'){ toast('Only the school office can issue certificates.'); return; }
+  const label = certTypeLabel(type);
+  const students = (DB.students||[]).slice().sort((a,b)=>String(a.name||'').localeCompare(String(b.name||'')));
+  if(!students.length){ toast('Add a student first — there is no one to issue a certificate for.'); return; }
+  openModal(`
+    <div class="modal-head"><h3>Issue ${escapeHtml(label)}</h3><button class="close-x" onclick="closeModal()" aria-label="Close">✕</button></div>
+    <div class="modal-body">
+      <div class="field"><label>Student</label><select id="certStudent" onchange="certStudentWarn('${type}')">${students.map(s=>`<option value="${escapeHtml(s.id)}">${escapeHtml(s.name)} · Class ${escapeHtml(s.cls)}${s.sec?'-'+escapeHtml(s.sec):''} · ${escapeHtml(s.roll||'')}</option>`).join('')}</select></div>
+      <div id="certLeftWarn" style="font-size:12.5px;color:var(--danger);line-height:1.6;margin-bottom:8px;"></div>
+      ${type==='leaving' ? `
+      <div class="field"><label>Date of Leaving</label><input type="date" id="certLeavingDate" value="${todayLocalISO()}"></div>
+      <div class="field"><label>Reason for Leaving</label><input id="certReason" placeholder="e.g. Family moved to another city" autocomplete="off"></div>
+      <div class="field"><label>Conduct / Character Note</label><input id="certConduct" placeholder="e.g. Good conduct and character throughout the stay" autocomplete="off"></div>
+      <label style="display:flex;gap:8px;align-items:flex-start;font-size:13px;line-height:1.5;margin-top:4px;"><input type="checkbox" id="certMarkLeft" style="margin-top:3px;"> Also mark this student as <b>Left</b> in the school register (you will be asked to confirm before anything changes)</label>` : ''}
+      ${type==='character' ? `<div class="field"><label>Conduct Note</label><input id="certConduct" placeholder="e.g. Good conduct and character" autocomplete="off"></div>` : ''}
+      <div style="display:flex;gap:8px;justify-content:flex-end;margin-top:14px;"><button class="btn btn-ghost" onclick="closeModal()">Cancel</button><button class="btn btn-gold" onclick="submitIssueCertificate('${type}')">Issue Certificate</button></div>
+    </div>`);
+  certStudentWarn(type);
+}
+// Live warning under the student picker: a Bonafide Certificate cannot
+// go to a student who has left, and a leaving student is flagged for
+// the other two types too.
+function certStudentWarn(type){
+  const warnEl = document.getElementById('certLeftWarn');
+  const sel = document.getElementById('certStudent');
+  if(!warnEl || !sel) return;
+  const st = (DB.students||[]).find(s=>String(s.id)===String(sel.value));
+  if(!st){ warnEl.textContent = ''; return; }
+  if(st.status==='Left' && type==='bonafide'){
+    warnEl.textContent = '⚠️ '+st.name+' has left the school — a Bonafide Certificate cannot be issued for a student who is no longer enrolled.';
+  } else if(st.status==='Left'){
+    warnEl.textContent = st.name+' has left the school (status: Left).';
+    warnEl.style.color = 'var(--slate-soft)';
+  } else {
+    warnEl.textContent = '';
+    warnEl.style.color = '';
+  }
+}
+async function submitIssueCertificate(type){
+  const studentId = document.getElementById('certStudent').value;
+  const data = { type, studentId };
+  if(type==='leaving'){
+    data.leavingDate = document.getElementById('certLeavingDate').value;
+    data.reason = document.getElementById('certReason').value.trim();
+    data.conduct = document.getElementById('certConduct').value.trim();
+  }
+  if(type==='character'){ data.conduct = document.getElementById('certConduct').value.trim(); }
+  const row = await issueCertificate(data);
+  if(!row) return; // refused or failed — the toast already explains why
+  // SLC only: the "mark as Left" offer. Nothing changes unless the box
+  // was ticked AND the confirm() is accepted.
+  let leftMsg = '';
+  if(type==='leaving'){
+    const box = document.getElementById('certMarkLeft');
+    if(box && box.checked){
+      const stu = DB.students.find(s=>String(s.id)===String(studentId));
+      if(stu && stu.status!=='Left' && confirm('Mark '+stu.name+' as "Left" in the school register?')){
+        if(await markStudentLeftIfConfirmed(studentId, true)) leftMsg = ' Student marked as Left.';
+      }
+    }
+  }
+  closeModal(); RENDER.exams();
+  toast('Certificate '+row.certNo+' issued ✓.'+leftMsg);
+}
+async function deleteCertificate(certId){
+  const cert = (DB.certificates||[]).find(c=>String(c.id)===String(certId));
+  if(!cert) return;
+  if(!confirm('Delete certificate '+cert.certNo+' ('+cert.studentName+' — '+certTypeLabel(cert.type)+')? It can be restored from Settings → Trash & Activity.')) return;
+  const ok = await apiRemove('certificates', certId);
+  if(ok){
+    DB.certificates = DB.certificates.filter(c=>String(c.id)!==String(certId));
+    if(!cloudMode) saveDB();
+    RENDER.exams();
+    toast('Certificate deleted — it can be restored from Trash ✓');
+  }
+}
+// One row of the issued-certificates list. canManage=false (Parents)
+// hides the Delete button; Re-print is always available.
+function certificateRowHTML(c, canManage){
+  return `<div style="display:flex;align-items:center;gap:10px;padding:9px 10px;border:1px solid var(--line);border-radius:8px;margin-bottom:6px;flex-wrap:wrap;">
+    <div style="flex:1;min-width:180px;">
+      <div style="font-size:13.5px;font-weight:600;color:var(--ink);">${escapeHtml(c.studentName||'—')}</div>
+      <div style="font-size:12px;color:var(--slate-soft);">${escapeHtml(certTypeLabel(c.type))} · ${escapeHtml(c.certNo||'—')} · Issued ${escapeHtml(friendlyDate(c.issueDate))}</div>
+    </div>
+    <button class="btn btn-ghost btn-sm" onclick="printCertificate('${escapeHtml(c.id)}')">Re-print</button>
+    ${canManage ? `<button class="btn btn-danger btn-sm" onclick="deleteCertificate('${escapeHtml(c.id)}')">Delete</button>` : ''}
+  </div>`;
+}
+// Staff view: issue buttons + full list, newest first.
+function certificatesSectionHTML(){
+  const certs = (DB.certificates||[]).slice().sort((a,b)=>String(b.issueDate||'').localeCompare(String(a.issueDate||'')) || String(b.certNo||'').localeCompare(String(a.certNo||'')));
+  return `<div class="card" style="margin-bottom:16px;">
+    <div class="card-head"><div><h2>Certificates</h2><div class="sub">School Leaving, Bonafide and Character certificates — printed on the school letterhead from the student's own record. Certificate numbers run in order and are never reused.</div></div></div>
+    <div style="display:flex;gap:8px;flex-wrap:wrap;margin-bottom:12px;">
+      <button class="btn btn-gold btn-sm" onclick="openIssueCertificate('leaving')">Issue School Leaving Certificate</button>
+      <button class="btn btn-gold btn-sm" onclick="openIssueCertificate('bonafide')">Issue Bonafide Certificate</button>
+      <button class="btn btn-gold btn-sm" onclick="openIssueCertificate('character')">Issue Character Certificate</button>
+    </div>
+    ${certs.length ? certs.map(c=>certificateRowHTML(c, true)).join('') : `<div style="font-size:13px;color:var(--slate-soft);line-height:1.7;">No certificates issued yet — pick a type above to issue the first one.</div>`}
+  </div>`;
+}
+// Parent view: only their own child's certificates, re-print only —
+// no issue buttons, no delete.
+function parentCertificatesSectionHTML(child){
+  const certs = (DB.certificates||[]).filter(c=>String(c.studentId)===String(child.id)).slice().sort((a,b)=>String(b.issueDate||'').localeCompare(String(a.issueDate||'')) || String(b.certNo||'').localeCompare(String(a.certNo||'')));
+  return `<div class="card" style="margin-bottom:16px;">
+    <div class="card-head"><div><h2>Certificates — ${escapeHtml(child.name)}</h2><div class="sub">Certificates the school has issued for your child. Re-print any of them below.</div></div></div>
+    ${certs.length ? certs.map(c=>certificateRowHTML(c, false)).join('') : `<div style="font-size:13px;color:var(--slate-soft);line-height:1.7;">No certificates issued for ${escapeHtml(child.name)} yet.</div>`}
+  </div>`;
 }
 
 // Parent view: only their own linked child's result card. No student
@@ -3067,7 +3456,7 @@ function renderParentExams(){
   rcState.studentId = child.id;
   const saved = (DB.results||[]).filter(r=>String(r.studentId)===String(child.id));
   if(!saved.length){
-    content().innerHTML = `<div class="section-title">Exams & Results — ${escapeHtml(child.name)}</div><div class="section-sub">Class ${escapeHtml(child.cls)}-${escapeHtml(child.sec)} · Roll No. ${escapeHtml(child.roll)}</div><div class="card" style="text-align:center;padding:36px 20px;"><div style="font-family:'Fraunces';font-size:18px;color:var(--ink);margin-bottom:6px;">No result card published yet</div><div style="font-size:13px;color:var(--slate-soft);line-height:1.7;">The school has not saved any marks for ${escapeHtml(child.name)} yet. Please check back after the next exam.</div></div>`;
+    content().innerHTML = `<div class="section-title">Exams & Results — ${escapeHtml(child.name)}</div><div class="section-sub">Class ${escapeHtml(child.cls)}-${escapeHtml(child.sec)} · Roll No. ${escapeHtml(child.roll)}</div><div class="card" style="text-align:center;padding:36px 20px;"><div style="font-family:'Fraunces';font-size:18px;color:var(--ink);margin-bottom:6px;">No result card published yet</div><div style="font-size:13px;color:var(--slate-soft);line-height:1.7;">The school has not saved any marks for ${escapeHtml(child.name)} yet. Please check back after the next exam.</div></div>${parentCertificatesSectionHTML(child)}`;
     return;
   }
   const examNames = [...new Set(saved.map(r=>r.examName||String(r.examId||'Exam')))];
@@ -3079,6 +3468,7 @@ function renderParentExams(){
   <div class="section-title">Exams & Results — ${escapeHtml(child.name)}</div>
   <div class="section-sub">Class ${escapeHtml(child.cls)}-${escapeHtml(child.sec)} · Roll No. ${escapeHtml(child.roll)} · This is your child's result card only.</div>
   ${examNames.length>1 ? `<div class="toolbar"><div class="field"><label style="font-size:11px;color:var(--slate-soft);">Exam</label><select onchange="parentPickExam(this.value)">${examNames.map(n=>`<option ${n===rcState.examName?'selected':''}>${escapeHtml(n)}</option>`).join('')}</select></div></div>` : ''}
+  ${parentCertificatesSectionHTML(child)}
   <div id="resultBuilderCard"></div>
   `;
   renderResultBuilder();
@@ -4611,8 +5001,187 @@ RENDER.staff = function(){
       }).join('') || '<tr><td colspan="7" style="text-align:center;padding:20px;color:var(--slate-soft);">No salary payments recorded yet.</td></tr>'}
     </tbody>
   </table></div>
+
+  ${leaveSectionHTML()}
   `;
 };
+/* ---------- STAFF LEAVE (v2.4) ---------- */
+// Leave requests live in the 'leaves' collection (same JSONB records
+// pattern as every other collection — no schema change). A request is
+// informational only: approved leave NEVER changes pay (payruns) or staff
+// attendance marking. No leave policy or fixed entitlement exists anywhere
+// in the app — the summary below shows only days actually taken.
+//
+// Role scoping: there is NO user↔staff link in the system. The users table
+// has only linked_student_id (parents) and assigned_class (teachers), and
+// the JWT carries only those two fields — so a Teacher/Accountant login
+// cannot be tied to a staff record. Consequences, deliberately:
+//   - Only the Admin can create a request (on behalf of a staff member,
+//     via the staff picker) and only the Admin can approve/reject/delete.
+//   - A non-Admin who reaches this module sees no other staff member's
+//     leave at all (leaveRowsForUser() returns [] without a link).
+//   - leaveRowsForUser() already honours a future DB.user.linkedStaffId:
+//     if a staff link is ever added to users/JWT, non-Admins will see
+//     exactly their own rows with no further change here.
+const LEAVE_TYPES = ['Sick','Casual','Annual','Emergency'];
+function leaveSummaryYear(){ return new Date().getFullYear(); }
+// Strict YYYY-MM-DD → local Date (never UTC, so a date cannot shift a day
+// in PKT the way toISOString() dates did before v2.1.1). Returns null for
+// malformed or impossible dates (e.g. 2026-02-30).
+function parseLeaveDate(iso){
+  const m = /^(\d{4})-(\d{2})-(\d{2})$/.exec(iso || '');
+  if(!m) return null;
+  const d = new Date(+m[1], +m[2]-1, +m[3]);
+  return (d.getFullYear()===+m[1] && d.getMonth()===+m[2]-1 && d.getDate()===+m[3]) ? d : null;
+}
+// Inclusive day count: from 2026-12-09 to 2026-12-11 is 3 days.
+function leaveDayCount(fromISO, toISO){
+  const a = parseLeaveDate(fromISO), b = parseLeaveDate(toISO);
+  if(!a || !b) return 0;
+  return Math.round((b - a) / 86400000) + 1;
+}
+// Returns an error message, or null when the request is valid.
+function validateLeaveRequest(r){
+  if(!r.staffId || !(DB.staff||[]).some(s=>String(s.id)===String(r.staffId))) return 'Select a staff member';
+  if(!LEAVE_TYPES.includes(r.type)) return 'Leave type must be Sick, Casual, Annual or Emergency';
+  if(!r.fromDate || !r.toDate) return 'Enter both the from-date and the to-date';
+  const a = parseLeaveDate(r.fromDate), b = parseLeaveDate(r.toDate);
+  if(!a || !b) return 'Enter valid dates';
+  if(b < a) return 'To-date cannot be before from-date';
+  if(!r.reason || !r.reason.trim()) return 'Enter a reason for the leave';
+  return null;
+}
+// Rows this login is allowed to see. Admin: all. Anyone else: only the
+// rows of the staff record linked to their login — no link, no rows.
+function leaveRowsForUser(){
+  const all = DB.leaves || [];
+  if(DB.user.role === 'Admin') return all;
+  const link = DB.user.linkedStaffId || null;
+  if(!link) return [];
+  return all.filter(l=>String(l.staffId)===String(link));
+}
+// Approved days actually taken in `year`, by type. Only Approved requests
+// count; Pending/Rejected count 0. A request belongs to the year its
+// from-date falls in. No allowance/entitlement is shown — none exists.
+function leaveSummaryFor(staffId, year){
+  const byType = {}; LEAVE_TYPES.forEach(t=>{ byType[t] = 0; });
+  (DB.leaves||[]).forEach(l=>{
+    if(String(l.staffId)!==String(staffId)) return;
+    if(l.status !== 'Approved') return;
+    if(!LEAVE_TYPES.includes(l.type)) return;
+    const d = parseLeaveDate(l.fromDate);
+    if(!d || d.getFullYear()!==year) return;
+    byType[l.type] += leaveDayCount(l.fromDate, l.toDate);
+  });
+  return { byType, total: LEAVE_TYPES.reduce((n,t)=>n+byType[t], 0) };
+}
+function leaveSectionHTML(){
+  const isAdmin = DB.user.role === 'Admin';
+  let html = `
+  <div class="toolbar" style="margin-top:26px;"><h2 style="margin:0;font-family:'Fraunces';font-size:18px;color:var(--ink);">Staff Leave</h2></div>
+  <div class="section-sub" style="margin-top:2px;">Leave requests and approved days taken. Approved leave is informational only — it never changes pay or attendance.</div>`;
+  if(!isAdmin){
+    // No user↔staff link exists, so a non-Admin cannot be scoped to their
+    // own record: show no rows at all rather than another member's leave.
+    html += `<div class="section-sub" style="margin-top:8px;">Leave requests are managed by the school Admin. If you need leave, please ask the Admin to record it for you.</div>`;
+    return html;
+  }
+  html += `
+  <div class="card" style="margin-top:12px;padding:14px;">
+    <h3 style="margin:0 0 10px;font-size:15px;">Request Leave (on behalf of a staff member)</h3>
+    <div class="grid g2">
+      <div class="field"><label>Staff Member</label><select id="lvStaff">${(DB.staff||[]).map(s=>`<option value="${escapeHtml(s.id)}">${escapeHtml(s.name)} (${escapeHtml(s.role)})</option>`).join('') || '<option value="">No staff yet</option>'}</select></div>
+      <div class="field"><label>Leave Type</label><select id="lvType">${LEAVE_TYPES.map(t=>`<option>${t}</option>`).join('')}</select></div>
+      <div class="field"><label>From Date</label><input type="date" id="lvFrom"></div>
+      <div class="field"><label>To Date</label><input type="date" id="lvTo"></div>
+    </div>
+    <div class="field"><label>Reason</label><input id="lvReason" placeholder="e.g. Fever — doctor advised rest"></div>
+    <button class="btn btn-gold" onclick="saveLeaveRequest()">Submit Leave Request</button>
+  </div>
+  <div class="section-sub" style="margin-top:14px;">Approved leave days taken in ${leaveSummaryYear()} — by type (no fixed entitlement: this shows only days actually taken)</div>
+  <div class="table-wrap"><table>
+    <thead><tr><th>Staff</th><th>Sick</th><th>Casual</th><th>Annual</th><th>Emergency</th><th>Total</th></tr></thead>
+    <tbody>
+      ${(DB.staff||[]).map(s=>{
+        const sum = leaveSummaryFor(s.id, leaveSummaryYear());
+        return `<tr><td>${escapeHtml(s.name)}</td><td class="tabular">${sum.byType.Sick}</td><td class="tabular">${sum.byType.Casual}</td><td class="tabular">${sum.byType.Annual}</td><td class="tabular">${sum.byType.Emergency}</td><td class="tabular" style="font-weight:700;">${sum.total}</td></tr>`;
+      }).join('') || '<tr><td colspan="6" style="text-align:center;padding:20px;color:var(--slate-soft);">No staff yet.</td></tr>'}
+    </tbody>
+  </table></div>
+  <div class="section-sub" style="margin-top:14px;">Leave requests</div>
+  <div class="table-wrap"><table>
+    <thead><tr><th>Staff</th><th>Type</th><th>From</th><th>To</th><th>Days</th><th>Reason</th><th>Status</th><th>Admin Note</th><th></th></tr></thead>
+    <tbody>
+      ${leaveRowsForUser().slice().sort((a,b)=>(b.fromDate||'')<(a.fromDate||'')?-1:1).map(l=>{
+        const st = (DB.staff||[]).find(s=>String(s.id)===String(l.staffId));
+        const badge = l.status==='Approved' ? 'success' : (l.status==='Rejected' ? 'danger' : 'warn');
+        const days = leaveDayCount(l.fromDate, l.toDate);
+        return `<tr>
+          <td>${escapeHtml(st?st.name:'Unknown')}</td>
+          <td>${escapeHtml(l.type)}</td>
+          <td class="tabular">${escapeHtml(l.fromDate)}</td>
+          <td class="tabular">${escapeHtml(l.toDate)}</td>
+          <td class="tabular">${days}</td>
+          <td>${escapeHtml(l.reason)}</td>
+          <td><span class="badge ${badge}">${escapeHtml(l.status)}</span></td>
+          <td>${escapeHtml(l.adminNote || '')}</td>
+          <td style="white-space:nowrap;">${l.status==='Pending'
+            ? `<button class="btn btn-gold btn-sm" onclick="openLeaveDecision('${l.id}','Approved')">Approve</button> <button class="btn btn-ghost btn-sm" onclick="openLeaveDecision('${l.id}','Rejected')">Reject</button> `
+            : ''}<button class="icon-btn" aria-label="Delete leave request" onclick="deleteLeave('${l.id}')">${icon('trash')}</button></td>
+        </tr>`;
+      }).join('') || '<tr><td colspan="9" style="text-align:center;padding:20px;color:var(--slate-soft);">No leave requests yet.</td></tr>'}
+    </tbody>
+  </table></div>`;
+  return html;
+}
+async function saveLeaveRequest(){
+  if(DB.user.role!=='Admin'){ toast('Only the Admin can record leave requests'); return; }
+  const payload = { staffId: document.getElementById('lvStaff').value, type: document.getElementById('lvType').value, fromDate: document.getElementById('lvFrom').value, toDate: document.getElementById('lvTo').value, reason: document.getElementById('lvReason').value.trim(), status:'Pending', adminNote:'', requestedBy: DB.user.name || 'Admin', requestedAt: new Date().toISOString().slice(0,10) };
+  const err = validateLeaveRequest(payload);
+  if(err){ toast(err); return; }
+  const row = await apiCreate('leaves', payload);
+  if(!row) return;
+  DB.leaves = DB.leaves || []; DB.leaves.push(row);
+  saveDB(); RENDER.staff(); toast('Leave request submitted ✓');
+}
+let pendingLeaveDecision = null;
+function openLeaveDecision(id, status){
+  if(DB.user.role!=='Admin'){ toast('Only the Admin can approve or reject leave'); return; }
+  const l = (DB.leaves||[]).find(x=>String(x.id)===String(id));
+  if(!l || l.status!=='Pending'){ toast('This request has already been decided'); return; }
+  pendingLeaveDecision = { id, status };
+  const st = (DB.staff||[]).find(s=>String(s.id)===String(l.staffId));
+  const days = leaveDayCount(l.fromDate, l.toDate);
+  openModal(`
+    <div class="modal-head"><h3>${status==='Approved'?'Approve':'Reject'} Leave Request</h3><button class="close-x" onclick="closeModal()" aria-label="Close">✕</button></div>
+    <div class="modal-body">
+      <p><b>${escapeHtml(st?st.name:'Unknown')}</b> · ${escapeHtml(l.type)} · ${escapeHtml(l.fromDate)} to ${escapeHtml(l.toDate)} (${days} day${days===1?'':'s'})</p>
+      <p style="color:var(--slate);">Reason: ${escapeHtml(l.reason)}</p>
+      <div class="field"><label>Note for the staff member (optional)</label><input id="lvNote" placeholder="e.g. Approved — please share a medical certificate on return"></div>
+    </div>
+    <div class="modal-foot"><button class="btn btn-ghost" onclick="closeModal()">Cancel</button><button class="btn btn-primary" style="width:auto;" onclick="confirmLeaveDecision()">Confirm ${status==='Approved'?'Approval':'Rejection'}</button></div>
+  `);
+}
+async function confirmLeaveDecision(){
+  if(!pendingLeaveDecision) return;
+  const { id, status } = pendingLeaveDecision;
+  const note = ((document.getElementById('lvNote')||{}).value || '').trim();
+  const ok = await apiUpdate('leaves', id, { status, adminNote: note, decidedBy: DB.user.name || 'Admin', decidedAt: new Date().toISOString().slice(0,10) });
+  if(!ok){ pendingLeaveDecision = null; return; }
+  const l = (DB.leaves||[]).find(x=>String(x.id)===String(id));
+  if(l){ l.status = status; l.adminNote = note; l.decidedBy = DB.user.name || 'Admin'; l.decidedAt = new Date().toISOString().slice(0,10); }
+  pendingLeaveDecision = null;
+  closeModal(); saveDB(); RENDER.staff();
+  toast('Leave request ' + status.toLowerCase() + ' ✓');
+}
+async function deleteLeave(id){
+  if(DB.user.role!=='Admin'){ toast('Only the Admin can delete leave requests'); return; }
+  if(!confirm('Delete this leave request? You can restore it later from Trash in Settings.')) return;
+  const ok = await apiRemove('leaves', id);
+  if(!ok) return;
+  DB.leaves = (DB.leaves||[]).filter(l=>String(l.id)!==String(id));
+  RENDER.staff(); saveDB(); toast('Leave request removed');
+}
 function updatePayNet(id){
   const s = DB.staff.find(x=>String(x.id)===String(id));
   const allow = numOr(readNum('payAllow_'+id, 0), 0);
@@ -5925,11 +6494,13 @@ const TRASH_COLLECTIONS = [
   { endpoint:'transport', label:'Transport' },
   { endpoint:'payruns', label:'Payruns' },
   { endpoint:'bookloans', label:'Book Loans' },
+  { endpoint:'certificates', label:'Certificates' },
   { endpoint:'expenses', label:'Expenses' },
   { endpoint:'registrations', label:'Registration Fees' },
   { endpoint:'materialcharges', label:'Material Charges' },
   { endpoint:'complaints', label:'Complaints' },
   { endpoint:'timetables', label:'Timetables' },
+  { endpoint:'leaves', label:'Leave Requests' },
 ];
 function dbKeyForCollection(c){ return c === 'materialcharges' ? 'materialCharges' : c; }
 function studentNameById(id){
@@ -5974,6 +6545,8 @@ function trashLabel(collection, row){
     case 'materialcharges': return (stuName || 'Material charge') + (row.item ? ' · ' + row.item : '') + (row.amount != null ? ' · ' + fmt(row.amount) : '');
     case 'complaints': return (row.subject||'—') + (row.from ? ' · ' + row.from : '');
     case 'timetables': return 'Class ' + (row.cls || '—') + ' timetable';
+    case 'certificates': return (stuName || (row.studentName||'Certificate')) + (row.type ? ' · ' + (CERT_TYPES[row.type] || row.type) : '') + (row.certNo ? ' · ' + row.certNo : '') + (row.issueDate ? ' · ' + row.issueDate : '');
+    case 'leaves': return (row.staffId ? (staffNameById(row.staffId) || 'Staff #' + row.staffId) : 'Leave') + (row.type ? ' · ' + row.type : '') + (row.fromDate ? ' · ' + row.fromDate + ' to ' + (row.toDate || '—') : '') + (row.status ? ' · ' + row.status : '');
     default: return row.name || row.title || row.subject || ('Record ' + row.id);
   }
 }

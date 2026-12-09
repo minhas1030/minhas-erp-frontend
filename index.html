@@ -405,10 +405,10 @@ tbody tr:hover{background:#FBF8EF;}
         </div>
         <div class="field">
           <label>Password</label>
-          <input id="loginPass" type="password" placeholder="••••••••" value="••••••••" />
+          <input id="loginPass" type="password" placeholder="Enter any password" value="" />
         </div>
         <button class="btn btn-ghost" id="demoLoginBtn" style="width:100%;" onclick="doLogin()">Sign in to Dashboard (Demo)</button>
-        <div class="login-note">Demo mode &mdash; any credentials work, data stays in this browser only. Not connected to your real school data. <button class="btn btn-ghost btn-sm" style="margin-top:8px;" onclick="if(confirm('Clear ALL demo data and start with a blank school?')) startEmptySchool();">Start empty instead (clear demo data)</button></div>
+        <div class="login-note">Demo mode &mdash; any password works, data stays in this browser only. Not connected to your real school data. <button class="btn btn-ghost btn-sm" style="margin-top:8px;" onclick="openWipeConfirm('startEmpty')">Start empty instead (clear demo data)</button></div>
       </div>
     </div>
   </div>
@@ -447,7 +447,7 @@ tbody tr:hover{background:#FBF8EF;}
     </div>
     <div id="demoBanner" class="hidden" style="background:#FBF1DE;border-bottom:1px solid #E8D9A8;padding:10px 22px;font-size:12.5px;color:#7A5A12;display:flex;align-items:center;gap:10px;flex-wrap:wrap;">
       <b>⚠️ Demo Mode — sample data.</b><span style="flex:1;">Nothing here is saved to a real school database; data stays only in this browser and can be wiped by clearing it. Use the cloud login for real school data.</span>
-      <button class="btn btn-ghost btn-sm" onclick="if(confirm('Clear ALL demo data and start with a blank school? This cannot be undone.')) startEmptySchool();">Clear demo data</button>
+      <button class="btn btn-ghost btn-sm" onclick="openWipeConfirm('startEmpty')">Clear demo data</button>
       <button class="btn btn-gold btn-sm" onclick="doLogout()">Connect cloud backend</button>
     </div>
     <div class="content scrollbar-thin" id="content"></div>
@@ -745,14 +745,23 @@ let attState = {};
 
 /* ---------- PERSISTENCE (window.storage with localStorage fallback for standalone deploys) ---------- */
 const STORAGE_KEY = 'minhas-erp-db-v1';
+// v2.3 (P1-4): the cloud-mode local cache lives under a SEPARATE key.
+// The demo login restores STORAGE_KEY — if a cloud session ever saved its
+// school into that key, the next demo login displayed a real (or old test)
+// school's data as if it were the demo school. Cloud saves now go to
+// CLOUD_CACHE_KEY, which the demo login never reads.
+const CLOUD_CACHE_KEY = 'minhas-erp-cloud-cache-v1';
 let storageAvailable = typeof window.storage !== 'undefined';
 let localFallback = false;
 try{ localStorage.setItem('__test__','1'); localStorage.removeItem('__test__'); localFallback = true; }catch(e){ localFallback = false; }
 
 async function saveDB(){
   try{
-    if(storageAvailable){ await window.storage.set(STORAGE_KEY, JSON.stringify(DB)); }
-    else if(localFallback){ localStorage.setItem(STORAGE_KEY, JSON.stringify(DB)); }
+    // v2.3 (P1-4): cloud sessions cache under CLOUD_CACHE_KEY, demo sessions
+    // under STORAGE_KEY — the two snapshots can never overwrite each other.
+    const key = cloudMode ? CLOUD_CACHE_KEY : STORAGE_KEY;
+    if(storageAvailable){ await window.storage.set(key, JSON.stringify(DB)); }
+    else if(localFallback){ localStorage.setItem(key, JSON.stringify(DB)); }
   }catch(e){
     console.error('Save failed', e);
     toast('⚠️ Could not save — browser storage may be full or blocked. Export a backup from Settings before closing this tab.');
@@ -791,20 +800,24 @@ async function saveCloudSettings(){
     return false;
   }
 }
-function readLocalSnapshot(){
+function readLocalSnapshot(key){
+  key = key || STORAGE_KEY;
   try{
     if(storageAvailable && window.storage && window.storage.get){
       // window.storage is async in this app; localStorage is the sync path we can read here.
     }
     if(localFallback){
-      const raw = localStorage.getItem(STORAGE_KEY);
+      const raw = localStorage.getItem(key);
       if(raw) return JSON.parse(raw);
     }
   }catch(e){}
   return null;
 }
 function restoreLocalOnlyKeys(){
-  const snap = readLocalSnapshot();
+  // v2.3 (P1-4): cloud mode reads the cloud cache first; snapshots saved
+  // before v2.3 kept the preference under the demo key, so that is still
+  // honoured as a fallback.
+  const snap = (cloudMode && readLocalSnapshot(CLOUD_CACHE_KEY)) || readLocalSnapshot();
   if(!snap) return;
   LOCAL_ONLY_KEYS.forEach(k=>{ if(snap[k] !== undefined) DB[k] = snap[k]; });
 }
@@ -821,6 +834,10 @@ async function loadDB(){
   return false;
 }
 async function resetDemoData(){
+  // v2.3 (P1-5): demo-only. The Settings button is hidden in cloud mode,
+  // but the function itself refuses too, so no call path can ever wipe a
+  // cloud school from this UI.
+  if(cloudMode){ toast('Reset Demo Data is a demo-only tool — it cannot touch a cloud school.'); return; }
   try{
     if(storageAvailable){ await window.storage.delete(STORAGE_KEY); }
     else if(localFallback){ localStorage.removeItem(STORAGE_KEY); }
@@ -843,6 +860,11 @@ function setCloudTab(tab){
   document.getElementById('cloudSignupForm').classList.toggle('hidden', tab!=='signup');
 }
 
+// v2.3 (P1-4): only an auth failure (401/403 — expired or revoked login)
+// drops a saved session. A transient failure (network error, Render
+// waking up, a 500) keeps the stored token, so the next reload can resume
+// the session instead of forcing the user to type credentials again.
+function shouldDropSavedSession(e){ return !!(e && (e.status===401 || e.status===403)); }
 async function apiFetch(path, options={}){
   const base = API_BASE.replace(/\/$/, '');
   const res = await fetch(base + path, {
@@ -855,7 +877,15 @@ async function apiFetch(path, options={}){
   });
   let data = {};
   try{ data = await res.json(); }catch(e){}
-  if(!res.ok) throw new Error(data.error || ('Request failed ('+res.status+')'));
+  if(!res.ok){
+    // v2.3 (P1-4): callers need to tell an expired/revoked login (401/403 —
+    // the saved session must be dropped) from a transient failure (network
+    // error, Render waking up — the saved session must be KEPT so the next
+    // reload can resume it instead of forcing a fresh login).
+    const err = new Error(data.error || ('Request failed ('+res.status+')'));
+    err.status = res.status;
+    throw err;
+  }
   return data;
 }
 // Create/Update/Delete helpers — used by every module so cloud-connected schools
@@ -1018,6 +1048,13 @@ async function loadFromAPI(){
   // looking like a failed load for a parent login.
   const allEndpoints = ['students','staff','fees','expenses','attendance','homework','notices','events','complaints','admissions','library','transport','exams','registrations','materialcharges','timetables','results','payruns','bookloans'];
   const allDbKeys =    ['students','staff','fees','expenses','attendance','homework','notices','events','complaints','admissions','library','transport','exams','registrations','materialCharges','timetables','results','payruns','bookloans'];
+  // v2.3 (P1-4): never render stale data. The in-memory DB starts life as
+  // the built-in demo school ("Minhas Academy"); if a collection fetch
+  // fails below, the old code left that demo data in place and the app
+  // rendered it as if it were this school's records. Reset every
+  // collection to empty first — a failed load then shows nothing for that
+  // collection (plus the warning toast), never another school's data.
+  allDbKeys.forEach(k=>{ DB[k] = []; });
   const endpoints = DB.user.role==='Parent' ? allEndpoints.filter(e=>e!=='payruns') : allEndpoints;
   const dbKeys = endpoints.map(e=>allDbKeys[allEndpoints.indexOf(e)]);
 
@@ -1046,11 +1083,19 @@ async function loadFromAPI(){
     }catch(e){ failed.push('settings'); }
   }
 
+  let schoolLoadError = null;
   try{
     const school = await apiFetch('/school');
+    // v2.3 (P1-4): the school on the token must be the school we render.
+    // A missing school record, or a school id that does not match the
+    // token's school, is never papered over with the demo defaults —
+    // entry is refused instead. A mismatch is an auth problem (the saved
+    // session must be dropped), so it carries a 401 status.
+    if(!school || !school.id) throw new Error('School record not found for this login — please log in again.');
+    if(DB.user.schoolId && String(school.id) !== String(DB.user.schoolId)) throw Object.assign(new Error('This login belongs to a different school — please log in again.'), {status:401});
     const mapped = schoolToSettings(school);
     if(mapped) DB.settings = mapped;
-  }catch(e){ failed.push('school'); }
+  }catch(e){ failed.push('school'); schoolLoadError = e; }
 
   restoreLocalOnlyKeys();
   if(failed.length){
@@ -1059,7 +1104,19 @@ async function loadFromAPI(){
     // (students, or the school record itself) still blocks entry, so the
     // app never opens on an empty or wrong school.
     if(failed.includes('students') || failed.includes('school')){
-      throw new Error('Some data didn\'t load ('+failed.join(', ')+') — please check your connection and log in again before making changes.');
+      // Preserve the underlying cause (including its HTTP status) on the
+      // rethrown error, so the caller can tell an auth failure (401/403 —
+      // drop the saved session) from a transient one (keep it) (v2.3, P1-4).
+      let cause = null;
+      if(failed.includes('school') && schoolLoadError) cause = schoolLoadError;
+      else {
+        const si = allEndpoints.indexOf('students');
+        if(results[si] && results[si].status==='rejected') cause = results[si].reason;
+      }
+      const detail = (failed.includes('school') && schoolLoadError) ? schoolLoadError.message : 'Some data didn\'t load ('+failed.join(', ')+') — please check your connection and log in again before making changes.';
+      const err = new Error(detail);
+      if(cause && cause.status) err.status = cause.status;
+      throw err;
     }
     toast('⚠️ Some data didn\'t sync ('+failed.join(', ')+') — showing what loaded. Log in again to retry.');
   }
@@ -1117,7 +1174,10 @@ async function enterApp(fromCloud){
       if(st){ st.textContent = '⚠️ ' + e.message; st.style.color = 'var(--danger)'; }
       toast('⚠️ ' + e.message);
       cloudMode = false; authToken = '';
-      if(localFallback){ localStorage.removeItem('erp_token'); }
+      // v2.3 (P1-4): only an auth failure drops the SAVED session. On a
+      // transient load failure the token stays stored, so a reload retries
+      // the resume instead of making the user log in from scratch.
+      if(shouldDropSavedSession(e) && localFallback){ localStorage.removeItem('erp_token'); localStorage.removeItem('erp_api_base'); }
       return false;
     }
   }
@@ -1219,11 +1279,26 @@ document.getElementById('roleSelect').addEventListener('click',e=>{
   chip.classList.add('active');
 });
 
+// v2.3 (P1-4): a login must always ask for a password. The demo login
+// used to ignore the password field entirely (it was even pre-filled with
+// fake bullet characters), so typing a username alone walked straight into
+// whatever school snapshot this browser held. Demo mode still accepts any
+// password — it is sample data with no accounts — but one must be typed.
+function demoLoginPasswordOk(){
+  const pass = (document.getElementById('loginPass')||{}).value || '';
+  return pass !== '' && pass !== '••••••••';
+}
 async function doLogin(){
   const role = document.querySelector('.role-chip.active').dataset.role;
   const uname = document.getElementById('loginUser').value.trim() || 'admin';
   const btn = document.getElementById('demoLoginBtn');
   const originalLabel = btn.textContent;
+  if(!demoLoginPasswordOk()){
+    toast('Please enter a password to sign in.');
+    const pw = document.getElementById('loginPass');
+    if(pw) pw.focus();
+    return;
+  }
   btn.textContent = 'Signing in…'; btn.disabled = true;
   const hadSavedData = await loadDB();
   DB.user.role = role;
@@ -1327,7 +1402,7 @@ const URDU_UI = {
 function pt(en){ return (DB.user.role==='Parent' && DB.parentUrdu && URDU_UI[en]) ? URDU_UI[en] : en; }
 // The bell opens a real list: recent notices + students with unpaid dues (P1-12).
 function showNotifications(){
-  const dueStudents = DB.students.filter(s=>s.dues>0).slice(0,8);
+  const dueStudents = defaultersList(DB.students).slice(0,8);
   const recent = (DB.notices||[]).slice(0,5);
   const dot = document.getElementById('notifDot');
   openModal(`
@@ -1336,8 +1411,8 @@ function showNotifications(){
       <b style="font-size:13px;color:var(--ink);">Recent notices</b>
       ${recent.map(n=>`<div class="notice"><div class="meta">${escapeHtml(n.date)} · ${escapeHtml(n.audience)}</div><h4>${escapeHtml(n.title)}</h4></div>`).join('') || '<div style="font-size:12.5px;color:var(--slate-soft);padding:8px 0;">No notices yet.</div>'}
       <b style="font-size:13px;color:var(--ink);display:block;margin-top:14px;">Fees due</b>
-      ${dueStudents.map(s=>`<div style="display:flex;justify-content:space-between;font-size:13px;padding:8px 0;border-bottom:1px solid var(--line);"><span>${escapeHtml(s.name)} <span style="color:var(--slate-soft);">(${escapeHtml(s.cls)}-${escapeHtml(s.sec)})</span></span><b style="color:var(--danger);">${fmt(s.dues)}</b></div>`).join('') || '<div style="font-size:12.5px;color:var(--slate-soft);padding:8px 0;">No pending dues ✓</div>'}
-      ${DB.students.filter(s=>s.dues>0).length>8 ? `<div style="font-size:12px;color:var(--slate-soft);padding-top:6px;">+ ${DB.students.filter(s=>s.dues>0).length-8} more — see Fees &amp; Accounts.</div>` : ''}
+      ${dueStudents.map(s=>`<div style="display:flex;justify-content:space-between;font-size:13px;padding:8px 0;border-bottom:1px solid var(--line);"><span>${escapeHtml(s.name)} <span style="color:var(--slate-soft);">(${escapeHtml(s.cls)}-${escapeHtml(s.sec)})</span></span><b style="color:var(--danger);">${fmt(studentDues(s))}</b></div>`).join('') || '<div style="font-size:12.5px;color:var(--slate-soft);padding:8px 0;">No pending dues ✓</div>'}
+      ${defaultersList(DB.students).length>8 ? `<div style="font-size:12px;color:var(--slate-soft);padding-top:6px;">+ ${defaultersList(DB.students).length-8} more — see Fees &amp; Accounts.</div>` : ''}
     </div>
     <div class="modal-foot"><button class="btn btn-primary" style="width:auto;" onclick="closeModal();navigate('fees');">Open Fees</button></div>
   `);
@@ -1394,6 +1469,48 @@ function todayLocalISO(){
   const n = new Date();
   return localISODate(n.getFullYear(), n.getMonth(), n.getDate());
 }
+// Age from a stored date of birth (v2.3, P1-2). Returns completed years, or
+// null when there is no usable DOB (missing, malformed, or in the future) —
+// callers show "—" for null, so students added before DOB existed keep
+// working.
+function ageFromDob(dob){
+  if(!dob) return null;
+  const m = String(dob).slice(0,10).match(/^(\d{4})-(\d{2})-(\d{2})$/);
+  if(!m) return null;
+  const y = Number(m[1]), mo = Number(m[2]), d = Number(m[3]);
+  const born = new Date(y, mo-1, d);
+  if(isNaN(born.getTime()) || born.getFullYear()!==y || born.getMonth()!==mo-1 || born.getDate()!==d) return null;
+  const now = new Date();
+  let age = now.getFullYear() - y;
+  if(now.getMonth() < mo-1 || (now.getMonth()===mo-1 && now.getDate() < d)) age--;
+  return age < 0 ? null : age;
+}
+// A student's display age: computed from DOB when one is stored, otherwise
+// the legacy stored age (older records were saved with an age number and no
+// DOB), otherwise null ("—").
+function studentAge(s){
+  if(!s) return null;
+  const fromDob = ageFromDob(s.dob);
+  if(fromDob !== null) return fromDob;
+  const stored = Number(s.age);
+  return (s.age !== null && s.age !== undefined && s.age !== '' && !isNaN(stored) && stored > 0) ? stored : null;
+}
+// Hint line under the Date of Birth field in the student form (v2.3, P1-2).
+function dobAgeHintText(prefill){
+  if(prefill && prefill.dob){
+    const a = ageFromDob(prefill.dob);
+    return a===null ? 'That date of birth does not look valid.' : 'Age: '+a+' years (from date of birth)';
+  }
+  if(prefill && prefill.age) return 'Age on file: '+prefill.age+' years — add a date of birth to keep it exact.';
+  return 'Age will be worked out from the date of birth.';
+}
+function updateDobAgeHint(){
+  const el = document.getElementById('nsAgeHint');
+  const input = document.getElementById('nsDob');
+  if(!el || !input) return;
+  const a = ageFromDob(input.value);
+  el.textContent = input.value ? (a===null ? 'That date of birth does not look valid.' : 'Age: '+a+' years') : 'Age will be worked out from the date of birth.';
+}
 // Grade boundaries: school scale (A+ >= 90) or board/BISE scale (A+ >= 80, E >= 33).
 function gradeScaleBoundaries(){
   return DB.settings.gradeScale === 'board'
@@ -1403,6 +1520,35 @@ function gradeScaleBoundaries(){
 function gradeBadgeClass(g){ return (g==='A+'||g==='A'||g==='B+') ? 'success' : (g==='B'||g==='C'||g==='D'||g==='E') ? 'warn' : 'danger'; }
 // A student's effective monthly fee after their concession (P1-1).
 function studentMonthlyFee(s){ return Math.max(0, (Number(s.monthlyFee)||0) - (Number(s.concession)||0)); }
+// Month names, shared by the billing code (v2.3) instead of three inline copies.
+const MONTH_NAMES = ['January','February','March','April','May','June','July','August','September','October','November','December'];
+// Outstanding dues — the single billed-vs-paid truth (v2.3, P0-1 fix).
+//   studentDues(s) = stored balance + unpaid balance of every fee record.
+// The stored balance (s.dues) is a legacy lump sum: it only ever changes via
+// a payment (saveFee), a deleted paid record (deleteFee) or bill generation
+// converting it into an itemised bill — it never counts a month that also
+// has a fee record, so the two parts can never double-count. Before v2.3
+// every dues display read s.dues alone, and nothing ever billed a new month,
+// so a student with no payment record was invisible: Outstanding Rs 0, an
+// empty defaulter list and a "Paid: 10, Due: 0" donut for a school where
+// half the students had not paid. EVERY dues display in the app reads this
+// helper — never s.dues directly — so the Fees page, Students badges, the
+// dashboard, notifications, reminders and the Reports donut can never
+// disagree again. (feeBreakdownFor/arrearsFor are untouched: they already
+// read fee records directly, and their v2.1.1 paid-month semantics — a
+// fully-paid month totals Rs 0 with "Nothing due" — are preserved.)
+function studentDues(s){
+  if(!s) return 0;
+  const stored = Number(s.dues)||0;
+  const billed = (DB.fees||[]).filter(f=>String(f.studentId)===String(s.id))
+    .reduce((a,f)=>a+Math.max(0,(Number(f.amount)||0)-(Number(f.paid)||0)),0);
+  return Math.max(0, stored + billed);
+}
+// Defaulters, most-in-debt first — one shared list for the Fees page,
+// Reports and the printable report (v2.3).
+function defaultersList(students){
+  return (students||[]).filter(s=>studentDues(s)>0).sort((a,b)=>studentDues(b)-studentDues(a));
+}
 function toast(msg){
   const t=document.getElementById('toast');
   document.getElementById('toastMsg').textContent = msg;
@@ -1432,6 +1578,41 @@ function closeModal(){
 }
 document.getElementById('overlay').addEventListener('click',e=>{ if(e.target.id==='overlay') closeModal(); });
 function fmt(n){ return 'Rs ' + Number(n).toLocaleString('en-PK'); }
+// Tolerant number parsing (v2.3). Users type money the way the app prints it
+// ("40,000", "Rs 40,000") — but a <input type="number"> silently turns any
+// such value into "" in the browser, so Number(el.value)||0 stored 0 for a
+// real 40,000 salary and a real 24-seat capacity, and the save still toasted
+// success. parseNum strips thousands separators, spaces and currency letters
+// before Number(); readNum() refuses to guess — a field with text that still
+// does not parse returns NaN, so the caller can stop the save instead of
+// storing 0. A genuinely empty field returns the fallback (usually 0) —
+// unchanged behaviour for "left blank".
+function parseNum(raw){
+  if(raw === null || raw === undefined) return NaN;
+  if(typeof raw === 'number') return raw;
+  const s = String(raw).replace(/[^0-9.\-]/g,'');
+  if(!s || s==='-' || s==='.' || s==='-.' || s==='.-') return NaN;
+  return Number(s);
+}
+// Read a numeric input by id. Blank -> fallback; text that does not parse ->
+// NaN (caller must refuse the save, never store 0 for it). The matching
+// inputs are type="text" inputmode="decimal" so the raw text (commas
+// included) actually reaches this code — a type="number" input would have
+// discarded it before JS ever saw it.
+function readNum(id, fallback){
+  const el = document.getElementById(id);
+  if(!el) return fallback;
+  const raw = el.value;
+  if(raw === null || raw === undefined || String(raw).trim()==='') return fallback;
+  const n = parseNum(raw);
+  return Number.isFinite(n) ? n : NaN;
+}
+// Same tolerant parse for values that never went through an input (bulk
+// import cells, stored values): unparseable -> fallback, never NaN leaking in.
+function numOr(raw, fallback){
+  const n = parseNum(raw);
+  return Number.isFinite(n) ? n : fallback;
+}
 function friendlyDate(dateStr){
   if(!dateStr || dateStr==='-') return '—';
   const d = new Date(dateStr+'T00:00:00');
@@ -1489,10 +1670,36 @@ const RENDER = {};
 const content = ()=>document.getElementById('content');
 
 /* ---------------- DASHBOARD ---------------- */
+/* ---------- ATTENDANCE SUMMARY (v2.3, P1-1) ----------
+   One student counts ONCE per day. The backend has no uniqueness guard on
+   attendance, so a double-tap on Save (or a retried request) can leave two
+   rows for the same class+day — the old dashboard summed every row, so one
+   marked student showed as "2 present, 100%". Last record wins per
+   (date, class, student). The dashboard headline is the present COUNT with
+   the marked coverage stated honestly — never a % of the one class that
+   happened to be marked. */
+function dedupeAttendanceStatuses(records){
+  const map = {};
+  (records||[]).forEach(a=>{
+    const recs = a.records||{};
+    Object.keys(recs).forEach(sid=>{ map[a.date+'|'+a.cls+'|'+sid] = recs[sid]; });
+  });
+  return map;
+}
+function todayAttendanceSummary(){
+  const todayKey = todayLocalISO();
+  const map = dedupeAttendanceStatuses((DB.attendance||[]).filter(a=>a.date===todayKey));
+  let present=0, absent=0, leave=0;
+  Object.values(map).forEach(v=>{ if(v==='P') present++; else if(v==='A') absent++; else if(v==='L') leave++; });
+  const markedClasses = [...new Set((DB.attendance||[]).filter(a=>a.date===todayKey).map(a=>a.cls))].length;
+  const totalClasses = DB.classes.filter(c=>DB.students.some(s=>s.cls===c && s.status==='Active')).length;
+  return { date: todayKey, present, absent, leave, marked: present+absent+leave, markedClasses, totalClasses, hasMarks: (present+absent+leave)>0 };
+}
+
 RENDER.dashboard = function(){
   if(DB.user.role==='Parent'){ renderParentDashboard(); return; }
   const totalStudents = DB.students.filter(s=>s.status==='Active').length;
-  const totalDue = DB.students.reduce((a,s)=>a+(Number(s.dues)||0),0);
+  const totalDue = DB.students.reduce((a,s)=>a+studentDues(s),0);
   const staffCount = DB.staff.filter(s=>s.status==='Active').length;
   // Real numbers only (P0-4): this month's collection from fee payment dates,
   // today's attendance from the saved attendance records, real 6-month trend.
@@ -1501,12 +1708,11 @@ RENDER.dashboard = function(){
   const thisMonthName = now.toLocaleDateString('en-GB',{month:'long'});
   const collectedThisMonth = DB.fees.filter(f=>monthKeyOf(f.date)===thisMonthKey).reduce((a,f)=>a+(Number(f.paid)||0),0);
   const joinedThisMonth = DB.students.filter(s=>monthKeyOf(s.joinDate)===thisMonthKey).length;
-  const todayKey = now.toISOString().slice(0,10);
+  // v2.3 (P1-1): deduped per-student counts for today, with honest marked
+  // coverage — never a % that pretends unmarked classes were counted.
+  const att = todayAttendanceSummary();
+  const todayKey = att.date;
   const todayRecs = (DB.attendance||[]).filter(a=>a.date===todayKey);
-  let attP=0, attA=0, attL=0, attMarked=false;
-  todayRecs.forEach(a=>{ Object.values(a.records||{}).forEach(v=>{ attMarked=true; if(v==='P') attP++; else if(v==='A') attA++; else if(v==='L') attL++; }); });
-  const attTotal = attP+attA+attL;
-  const attPct = attTotal ? Math.round(attP/attTotal*100) : null;
   // 6-month fee trend, computed from actual payment dates (not the old static array).
   const trendLabels = [], trendValues = [];
   for(let i=5;i>=0;i--){
@@ -1529,7 +1735,7 @@ RENDER.dashboard = function(){
     <div class="card accent"><h3>Active Students</h3><div class="stat-num tabular">${totalStudents}</div><div class="stat-sub">${joinedThisMonth>0 ? '+'+joinedThisMonth+' joined this month' : 'No new admissions this month'}</div></div>
     <div class="card accent"><h3>Fee Collected (${thisMonthName})</h3><div class="stat-num tabular">${fmt(collectedThisMonth)}</div><div class="stat-sub">${fmt(totalDue)} outstanding</div></div>
     <div class="card accent"><h3>Staff Members</h3><div class="stat-num tabular">${staffCount}</div><div class="stat-sub">${DB.staff.filter(s=>s.role==='Teacher').length} teaching</div></div>
-    <div class="card accent"><h3>Today's Attendance</h3><div class="stat-num tabular">${attPct===null ? '—' : attPct+'%'}</div><div class="stat-sub">${attPct===null ? 'Not marked yet today' : attP+' present · '+attA+' absent · '+attL+' leave'}</div></div>
+    <div class="card accent"><h3>Today's Attendance</h3><div class="stat-num tabular">${att.hasMarks ? att.present : '—'}</div><div class="stat-sub">${att.hasMarks ? att.present+' present · '+att.absent+' absent · '+att.leave+' leave' : 'Not marked yet today'} · ${att.markedClasses} of ${att.totalClasses} classes marked</div></div>
   </div>
 
   <div class="grid g3" style="align-items:start;">
@@ -1540,13 +1746,14 @@ RENDER.dashboard = function(){
     </div>
     <div class="card">
       <div class="card-head"><div><h2>Today's Attendance</h2></div></div>
-      ${attMarked ? `
-      <div style="display:flex;justify-content:center;">${donutChart([{label:'Present',value:attP,color:'var(--success)'},{label:'Absent',value:attA,color:'var(--danger)'},{label:'Leave',value:attL,color:'var(--warn)'}],140)}</div>
+      ${att.hasMarks ? `
+      <div style="display:flex;justify-content:center;">${donutChart([{label:'Present',value:att.present,color:'var(--success)'},{label:'Absent',value:att.absent,color:'var(--danger)'},{label:'Leave',value:att.leave,color:'var(--warn)'}],140)}</div>
       <div class="chart-legend" style="justify-content:center;">
         <span><i style="background:var(--success)"></i>Present</span>
         <span><i style="background:var(--danger)"></i>Absent</span>
         <span><i style="background:var(--warn)"></i>Leave</span>
-      </div>` : `<div style="text-align:center;padding:26px 10px;color:var(--slate-soft);font-size:13px;line-height:1.7;">No attendance marked yet today.<br><button class="btn btn-gold btn-sm" style="margin-top:12px;" onclick="navigate('attendance')">Mark attendance</button></div>`}
+      </div>
+      ${att.markedClasses<att.totalClasses ? `<div style="margin-top:10px;font-size:12px;color:var(--warn);text-align:center;">Only ${att.markedClasses} of ${att.totalClasses} classes marked so far — this chart covers marked classes only.</div>` : ''}` : `<div style="text-align:center;padding:26px 10px;color:var(--slate-soft);font-size:13px;line-height:1.7;">No attendance marked yet today.<br><button class="btn btn-gold btn-sm" style="margin-top:12px;" onclick="navigate('attendance')">Mark attendance</button></div>`}
       ${unmarkedToday.length ? `<div style="margin-top:12px;padding-top:10px;border-top:1px solid var(--line);font-size:12px;color:var(--warn);"><b>Not marked today:</b> ${unmarkedToday.map(c=>'Class '+escapeHtml(c)).join(', ')}</div>` : ''}
     </div>
   </div>
@@ -1601,7 +1808,7 @@ function renderParentDashboard(){
 
   <div class="grid g4" style="margin-bottom:16px;">
     <div class="card accent"><h3>My Child</h3><div class="stat-num" style="font-size:19px;">${escapeHtml(child.name)}</div><div class="stat-sub">Class ${escapeHtml(child.cls)}-${escapeHtml(child.sec)} · Roll ${escapeHtml(child.roll||'—')}</div></div>
-    <div class="card accent"><h3>Outstanding Dues</h3><div class="stat-num tabular" style="color:${(Number(child.dues)||0)>0?'var(--danger)':'var(--success)'}">${fmt(Number(child.dues)||0)}</div><div class="stat-sub">${(Number(child.dues)||0)>0?'Please clear at the school office':'All clear ✓'}</div></div>
+    <div class="card accent"><h3>Outstanding Dues</h3><div class="stat-num tabular" style="color:${studentDues(child)>0?'var(--danger)':'var(--success)'}">${fmt(studentDues(child))}</div><div class="stat-sub">${studentDues(child)>0?'Please clear at the school office':'All clear ✓'}</div></div>
     <div class="card accent"><h3>Fee Paid (${thisMonthName})</h3><div class="stat-num tabular">${fmt(paidThisMonth)}</div><div class="stat-sub">${fmt(paidAllTime)} paid all time</div></div>
     <div class="card accent"><h3>Attendance (${thisMonthName})</h3><div class="stat-num tabular">${attPct===null?'—':attPct+'%'}</div><div class="stat-sub">${attPct===null?'Not marked yet this month':attP+' of '+attT+' days present'}</div></div>
   </div>
@@ -1657,7 +1864,7 @@ function renderStudentRows(filterText){
         <td>${escapeHtml(s.cls)}-${escapeHtml(s.sec)}</td>
         <td>${escapeHtml(s.parent)}</td>
         <td class="tabular">${escapeHtml(s.phone)}</td>
-        <td class="tabular">${s.dues>0?`<span style="color:var(--danger);font-weight:700;">${fmt(s.dues)}</span>`:'<span style="color:var(--success);font-weight:700;">Cleared</span>'}</td>
+        <td class="tabular">${studentDues(s)>0?`<span style="color:var(--danger);font-weight:700;">${fmt(studentDues(s))}</span>`:'<span style="color:var(--success);font-weight:700;">Cleared</span>'}</td>
         <td><span class="badge ${s.status==='Active'?'success':'neutral'}">${escapeHtml(s.status)}</span></td>
         <td>
           <button class="icon-btn" aria-label="View ${escapeHtml(s.name)}" onclick="openViewStudent('${s.id}')">${icon('eye')}</button>
@@ -1694,7 +1901,7 @@ function openAddStudent(prefill, editId){
         <div style="flex:1;">
           <div class="field"><label>Full Name</label><input id="nsName" placeholder="e.g. Ali Hassan" value="${prefill?escapeHtml(prefill.name):''}"></div>
           <div class="grid g2">
-            <div class="field"><label>Age</label><input type="number" id="nsAge" placeholder="e.g. 10" min="1" max="25" value="${escapeHtml(prefill&&prefill.age?prefill.age:'')}"></div>
+            <div class="field"><label>Date of Birth</label><input type="date" id="nsDob" value="${prefill&&prefill.dob?escapeHtml(prefill.dob):''}" onchange="updateDobAgeHint()"><div id="nsAgeHint" style="font-size:11.5px;color:var(--slate-soft);margin-top:4px;">${escapeHtml(dobAgeHintText(prefill))}</div></div>
             <div class="field"><label>Gender</label><select id="nsGender"><option value="M" ${prefill&&prefill.gender==='M'?'selected':''}>Male</option><option value="F" ${prefill&&prefill.gender==='F'?'selected':''}>Female</option></select></div>
           </div>
         </div>
@@ -1709,18 +1916,18 @@ function openAddStudent(prefill, editId){
       <div class="field"><label>Joining Date</label><input type="date" id="nsJoinDate" value="${escapeHtml(prefill&&prefill.joinDate?prefill.joinDate:new Date().toISOString().slice(0,10))}"></div>
 
       <div class="grid g2">
-        <div class="field"><label>Monthly Fee (PKR)</label><input type="number" id="nsFee" placeholder="e.g. 5000" value="${escapeHtml(prefill&&prefill.monthlyFee?prefill.monthlyFee:'')}"></div>
+        <div class="field"><label>Monthly Fee (PKR)</label><input type="text" inputmode="decimal" id="nsFee" placeholder="e.g. 5000" value="${escapeHtml(prefill&&prefill.monthlyFee?prefill.monthlyFee:'')}"></div>
         ${isEdit ? `<div class="field"><label>Status</label><select id="nsStatus">${['Active','Left','Alumni','Struck-off'].map(st=>`<option ${prefill&&prefill.status===st?'selected':''}>${st}</option>`).join('')}</select></div>`
-        : `<div class="field"><label>Registration Fee (PKR)</label><input type="number" id="nsRegFee" placeholder="e.g. 3000"></div>`}
+        : `<div class="field"><label>Registration Fee (PKR)</label><input type="text" inputmode="decimal" id="nsRegFee" placeholder="e.g. 3000"></div>`}
       </div>
       ${isEdit ? '' : `
       <div class="grid g2">
         <div class="field"><label>Material Charges Item</label><input id="nsMaterialItem" placeholder="e.g. Books & Uniform Set"></div>
-        <div class="field"><label>Material Charges Amount (PKR)</label><input type="number" id="nsMaterialAmount" placeholder="e.g. 4500"></div>
+        <div class="field"><label>Material Charges Amount (PKR)</label><input type="text" inputmode="decimal" id="nsMaterialAmount" placeholder="e.g. 4500"></div>
       </div>`}
       <div class="grid g2">
-        <div class="field"><label>Concession (PKR / month)</label><input type="number" id="nsConcession" placeholder="0" value="${escapeHtml(prefill&&prefill.concession?prefill.concession:'')}"></div>
-        <div class="field"><label>Sibling discount (%)</label><input type="number" id="nsSibling" placeholder="0" min="0" max="100" value="${escapeHtml(prefill&&prefill.siblingDiscount?prefill.siblingDiscount:'')}"></div>
+        <div class="field"><label>Concession (PKR / month)</label><input type="text" inputmode="decimal" id="nsConcession" placeholder="0" value="${escapeHtml(prefill&&prefill.concession?prefill.concession:'')}"></div>
+        <div class="field"><label>Sibling discount (%)</label><input type="text" inputmode="decimal" id="nsSibling" placeholder="0" min="0" max="100" value="${escapeHtml(prefill&&prefill.siblingDiscount?prefill.siblingDiscount:'')}"></div>
       </div>
 
       <div class="grid g2">
@@ -1768,10 +1975,22 @@ async function saveStudent(){
   if(!name){ toast('Please enter the student name'); return; }
   const cls = document.getElementById('nsClass').value;
   const sec = document.getElementById('nsSection').value;
-  const monthlyFee = Number(document.getElementById('nsFee').value) || 0;
+  // v2.3: readNum() parses "5,000" to 5000; a field with text that does not
+  // parse (NaN) stops the save instead of silently storing 0.
+  const monthlyFee = readNum('nsFee', 0);
+  const concessionVal = readNum('nsConcession', 0);
+  const siblingVal = readNum('nsSibling', 0);
+  const badStudentNum = [['Monthly Fee', monthlyFee], ['Concession', concessionVal], ['Sibling discount', siblingVal]].find(([,v])=>Number.isNaN(v));
+  if(badStudentNum){ toast('Enter a valid number for '+badStudentNum[0]+' (e.g. 5000)'); return; }
+  // v2.3 (P1-2): age is computed from the date of birth. On edit without a
+  // DOB, the previously stored age is kept so older records do not lose it.
+  const dobVal = document.getElementById('nsDob').value || null;
+  const dobAge = ageFromDob(dobVal);
+  const existingForAge = editingStudentId ? DB.students.find(x=>String(x.id)===String(editingStudentId)) : null;
   const payload = {
     name, cls, sec,
-    age: Number(document.getElementById('nsAge').value) || null,
+    dob: dobVal,
+    age: dobAge!==null ? dobAge : (existingForAge ? (Number(existingForAge.age)||null) : null),
     gender: document.getElementById('nsGender').value,
     photo: nsPhotoData,
     parent: document.getElementById('nsParent').value||'-',
@@ -1779,8 +1998,8 @@ async function saveStudent(){
     motherPhone: document.getElementById('nsMotherPhone').value||'',
     address: document.getElementById('nsAddr').value||'-',
     monthlyFee,
-    concession: Number(document.getElementById('nsConcession').value) || 0,
-    siblingDiscount: Number(document.getElementById('nsSibling').value) || 0,
+    concession: concessionVal,
+    siblingDiscount: siblingVal,
     joinDate: document.getElementById('nsJoinDate').value || new Date().toISOString().slice(0,10),
     transportRoute: document.getElementById('nsTransport') ? (document.getElementById('nsTransport').value || null) : null
   };
@@ -1798,9 +2017,15 @@ async function saveStudent(){
   // --- ADD path ---
   const dup = DB.students.find(x=>x.name.toLowerCase()===name.toLowerCase() && x.cls===cls);
   if(dup){ toast('⚠️ A student named '+name+' is already in Class '+cls+' ('+dup.roll+'). Add anyway? — change the name or class first.'); return; }
+  // Read + validate the one-off fees BEFORE creating the student, so a bad
+  // number stops the whole save instead of silently dropping the fee (v2.3).
+  const regFee = document.getElementById('nsRegFee') ? readNum('nsRegFee', 0) : 0;
+  const materialItem = document.getElementById('nsMaterialItem') ? document.getElementById('nsMaterialItem').value.trim() : '';
+  const materialAmount = document.getElementById('nsMaterialAmount') ? readNum('nsMaterialAmount', 0) : 0;
+  if(Number.isNaN(regFee)){ toast('Enter a valid number for Registration Fee (e.g. 3000)'); return; }
+  if(Number.isNaN(materialAmount)){ toast('Enter a valid number for Material Charges Amount (e.g. 4500)'); return; }
   payload.roll = nextRollNumber();
   payload.dues = 0; payload.status = 'Active';
-  const regFee = Number(document.getElementById('nsRegFee') ? document.getElementById('nsRegFee').value : 0) || 0;
   const row = await apiCreate('students', payload);
   if(!row) return;
   DB.students.push(row);
@@ -1808,8 +2033,6 @@ async function saveStudent(){
     const regRow = await apiCreate('registrations', { studentId: row.id, amount: regFee, date: new Date().toISOString().slice(0,10), method:'Cash', note:'New admission' });
     if(regRow) DB.registrations.push(regRow);
   }
-  const materialItem = document.getElementById('nsMaterialItem') ? document.getElementById('nsMaterialItem').value.trim() : '';
-  const materialAmount = document.getElementById('nsMaterialAmount') ? (Number(document.getElementById('nsMaterialAmount').value) || 0) : 0;
   if(materialItem && materialAmount > 0){
     const matRow = await apiCreate('materialCharges', { studentId: row.id, item: materialItem, amount: materialAmount, date: new Date().toISOString().slice(0,10), method:'Cash' });
     if(matRow) DB.materialCharges.push(matRow);
@@ -1872,6 +2095,12 @@ async function promoteClass(){
 
 /* ---------------- START EMPTY + SETUP WIZARD (P0-8) ---------------- */
 function startEmptySchool(){
+  // v2.3 (P1-5): demo-only, enforced here as well as in the UI. In cloud
+  // mode this used to clear the local snapshot and open the setup wizard —
+  // and finishing that wizard called saveCloudSettings(), which overwrote
+  // the school's real fee structure, classes and roll counter on the
+  // server. A cloud school's records can only be removed in the database.
+  if(cloudMode){ toast('Start Empty is a demo-only tool — it cannot clear a cloud school. To remove a cloud school, delete its records in the database.'); return; }
   const keepName = DB.settings.schoolName;
   ['students','staff','fees','expenses','attendance','homework','notices','events','complaints','admissions','library','transport','exams','registrations','materialCharges','timetables','results','payruns','bookloans','staffAttendance','feeStructure','trash'].forEach(k=>{ DB[k] = []; });
   DB.classes = ['Nursery','1','2','3','4','5','6','7','8','9','10'];
@@ -1886,6 +2115,44 @@ function startEmptySchool(){
   } else {
     location.reload();
   }
+}
+/* ---------- DESTRUCTIVE ACTIONS — TYPE-TO-CONFIRM (v2.3, P1-5) ----------
+   "Reset Demo Data" and "Start Empty" used to sit in Settings behind a
+   single native confirm(). A misclick could wipe a school. They now ask
+   the admin to type the school's exact name, and they refuse outright in
+   cloud mode (see the guards in resetDemoData/startEmptySchool) — a cloud
+   school's records can only be removed in the database itself. */
+function openWipeConfirm(kind){
+  const isReset = kind === 'reset';
+  const name = DB.settings.schoolName || '';
+  openModal(`
+    <div class="modal-head"><h3>${isReset ? 'Reset Demo Data' : 'Start Empty — Clear Everything'}</h3><button class="close-x" onclick="closeModal()" aria-label="Close">✕</button></div>
+    <div class="modal-body">
+      <div style="font-size:13.5px;line-height:1.7;color:var(--slate);">
+        ${isReset
+          ? 'This erases all saved <b>demo</b> data in this browser and restores the original sample data.'
+          : 'This deletes <b>ALL</b> students, fees, attendance and records in this browser and starts with a blank school.'}
+        This cannot be undone.
+      </div>
+      <div style="font-size:13px;line-height:1.7;margin-top:12px;">To confirm, type the school name exactly: <b>${escapeHtml(name)}</b></div>
+      <div class="field" style="margin-top:10px;"><input id="wipeConfirmName" placeholder="${escapeHtml(name)}" autocomplete="off"></div>
+      <div id="wipeConfirmError" style="font-size:12.5px;color:var(--danger);min-height:16px;"></div>
+    </div>
+    <div class="modal-foot"><button class="btn btn-ghost" onclick="closeModal()">Cancel</button><button class="btn btn-danger" style="width:auto;" onclick="doWipeConfirm('${kind}')">Yes, ${isReset ? 'Reset Demo Data' : 'Clear Everything'}</button></div>
+  `);
+  setTimeout(()=>{ const el = document.getElementById('wipeConfirmName'); if(el) el.focus(); }, 50);
+}
+function doWipeConfirm(kind){
+  const typed = (document.getElementById('wipeConfirmName')||{}).value || '';
+  const expected = DB.settings.schoolName || '';
+  if(typed.trim() !== expected.trim()){
+    const err = document.getElementById('wipeConfirmError');
+    if(err) err.textContent = 'That does not match the school name — nothing was deleted. Type it exactly as shown above.';
+    return; // wrong/missing confirmation: nothing happens (v2.3, P1-5)
+  }
+  closeModal();
+  if(kind === 'reset') resetDemoData();
+  else startEmptySchool();
 }
 let wizStep = 1;
 let wizData = {};
@@ -1907,7 +2174,7 @@ function renderWizardStep(){
       <div class="field"><label>Student Name</label><input id="wzStudent" placeholder="e.g. Ali Hassan"></div>
       <div class="grid g2">
         <div class="field"><label>Class</label><select id="wzClass">${(wizData.classes||'').split(',').map(c=>c.trim()).filter(Boolean).map(c=>`<option>${escapeHtml(c)}</option>`).join('')}</select></div>
-        <div class="field"><label>Monthly Fee (PKR)</label><input type="number" id="wzFee" placeholder="5000"></div>
+        <div class="field"><label>Monthly Fee (PKR)</label><input type="text" inputmode="decimal" id="wzFee" placeholder="5000"></div>
       </div>
       <div class="field"><label>Parent Phone (optional)</label><input id="wzPhone" placeholder="03XX-XXXXXXX"></div>
       <div style="font-size:12.5px;color:var(--slate-soft);">You can skip this and add students later from the Students page or by Excel import.</div>` }
@@ -1949,7 +2216,9 @@ async function finishWizard(addStudent){
     const name = document.getElementById('wzStudent').value.trim();
     if(name){
       const cls = document.getElementById('wzClass').value;
-      const row = await apiCreate('students', { name, roll: nextRollNumber(), cls, sec: DB.sections[0]||'A', age:null, gender:'M', photo:null, parent:'-', phone: document.getElementById('wzPhone').value||'-', motherPhone:'', address:'-', monthlyFee: Number(document.getElementById('wzFee').value)||0, concession:0, siblingDiscount:0, joinDate: new Date().toISOString().slice(0,10), dues:0, status:'Active' });
+      const wzFeeVal = readNum('wzFee', 0);
+      if(Number.isNaN(wzFeeVal)){ toast('Enter a valid number for Monthly Fee (e.g. 5000)'); return; }
+      const row = await apiCreate('students', { name, roll: nextRollNumber(), cls, sec: DB.sections[0]||'A', age:null, gender:'M', photo:null, parent:'-', phone: document.getElementById('wzPhone').value||'-', motherPhone:'', address:'-', monthlyFee: wzFeeVal, concession:0, siblingDiscount:0, joinDate: new Date().toISOString().slice(0,10), dues:0, status:'Active' });
       if(row) DB.students.push(row);
     }
   }
@@ -1968,6 +2237,7 @@ const BULK_FIELDS = [
   {key:'cls', label:'Class', required:true, guesses:['class','cls','grade']},
   {key:'sec', label:'Section', required:false, guesses:['section','sec']},
   {key:'age', label:'Age', required:false, guesses:['age']},
+  {key:'dob', label:'Date of Birth', required:false, guesses:['dob','date of birth','birth date','d.o.b.','d.o.b']},
   {key:'gender', label:'Gender', required:false, guesses:['gender','sex']},
   {key:'parent', label:'Parent / Guardian', required:false, guesses:['parent','guardian','father','father name','guardian name']},
   {key:'phone', label:'Phone', required:false, guesses:['phone','contact','mobile','cell','phone number']},
@@ -1996,8 +2266,8 @@ function openBulkImport(){
 
 function downloadImportTemplate(){
   const sample = [
-    {Name:'Ali Hassan', Class:'6', Section:'A', Age:11, Gender:'M', Parent:'Hassan Raza', Phone:'0300-1234567', Address:'Model Town, Sialkot', 'Monthly Fee':6000},
-    {Name:'Sara Ahmed', Class:'4', Section:'B', Age:9, Gender:'F', Parent:'Ahmed Ali', Phone:'0301-7654321', Address:'Cantt, Sialkot', 'Monthly Fee':5000}
+    {Name:'Ali Hassan', Class:'6', Section:'A', Age:11, 'Date of Birth':'2015-05-10', Gender:'M', Parent:'Hassan Raza', Phone:'0300-1234567', Address:'Model Town, Sialkot', 'Monthly Fee':6000},
+    {Name:'Sara Ahmed', Class:'4', Section:'B', Age:9, 'Date of Birth':'2017-02-20', Gender:'F', Parent:'Ahmed Ali', Phone:'0301-7654321', Address:'Cantt, Sialkot', 'Monthly Fee':5000}
   ];
   const ws = XLSX.utils.json_to_sheet(sample);
   const wb = XLSX.utils.book_new();
@@ -2082,12 +2352,15 @@ async function confirmBulkImport(){
       roll: nextRollNumber(),
       cls: clsVal,
       sec: String(mapping.sec ? row[mapping.sec] : 'A').trim() || 'A',
-      age: mapping.age ? (Number(row[mapping.age]) || null) : null,
+      // v2.3 (P1-2): a Date of Birth column is imported when present; the
+      // age is then worked out from it, falling back to the Age column.
+      dob: mapping.dob ? String(row[mapping.dob]||'').trim() || null : null,
+      age: mapping.dob && row[mapping.dob] ? ageFromDob(String(row[mapping.dob]).trim()) : (mapping.age ? numOr(parseNum(row[mapping.age]), null) : null),
       gender: mapping.gender ? String(row[mapping.gender]||'-').trim().charAt(0).toUpperCase() : '-',
       parent: mapping.parent ? String(row[mapping.parent]||'-').trim() : '-',
       phone: mapping.phone ? String(row[mapping.phone]||'-').trim() : '-',
       address: mapping.address ? String(row[mapping.address]||'-').trim() : '-',
-      monthlyFee: mapping.monthlyFee ? (Number(row[mapping.monthlyFee]) || 0) : 0,
+      monthlyFee: mapping.monthlyFee ? numOr(parseNum(row[mapping.monthlyFee]), 0) : 0,
       photo: null, dues:0, status:'Active'
     };
     const saved = await apiCreate('students', payload);
@@ -2115,7 +2388,8 @@ function openViewStudent(id){
         <div class="grid g2" style="font-size:13.5px;flex:1;">
           <div><b>Roll No.</b><div class="tabular" style="color:var(--slate-soft);">${escapeHtml(s.roll)}</div></div>
           <div><b>Class</b><div style="color:var(--slate-soft);">${escapeHtml(s.cls)}-${escapeHtml(s.sec)}</div></div>
-          <div><b>Age</b><div style="color:var(--slate-soft);">${s.age ? s.age+' years' : '—'}</div></div>
+          <div><b>Age</b><div style="color:var(--slate-soft);">${studentAge(s)===null?'—':studentAge(s)+' years'}</div></div>
+          <div><b>Date of Birth</b><div style="color:var(--slate-soft);">${s.dob?friendlyDate(s.dob):'—'}</div></div>
           <div><b>Admission Date</b><div style="color:var(--slate-soft);">${s.joinDate?friendlyDate(s.joinDate):'—'}</div></div>
         </div>
       </div>
@@ -2123,7 +2397,7 @@ function openViewStudent(id){
         <div><b>Guardian</b><div style="color:var(--slate-soft);">${escapeHtml(s.parent)}</div></div>
         <div><b>Phone (Father)</b><div class="tabular" style="color:var(--slate-soft);">${escapeHtml(s.phone)}</div></div>
         <div><b>Mother's Number</b><div class="tabular" style="color:var(--slate-soft);">${escapeHtml(s.motherPhone||'—')}</div></div>
-        <div><b>Fee Dues</b><div style="color:${s.dues>0?'var(--danger)':'var(--success)'};font-weight:700;">${s.dues>0?fmt(s.dues):'Cleared'}</div></div>
+        <div><b>Fee Dues</b><div style="color:${studentDues(s)>0?'var(--danger)':'var(--success)'};font-weight:700;">${studentDues(s)>0?fmt(studentDues(s)):'Cleared'}</div></div>
         <div><b>Monthly Fee</b><div style="color:var(--slate-soft);">${s.monthlyFee?fmt(s.monthlyFee):'Not set'}</div></div>
         <div><b>Status</b><div><span class="badge ${s.status==='Active'?'success':'neutral'}">${escapeHtml(s.status)}</span></div></div>
       </div>
@@ -2176,12 +2450,29 @@ function renderStudentQR(s){
   const holder = document.getElementById('studentQR');
   if(!holder || typeof QRCode === 'undefined') return;
   holder.innerHTML = '';
-  // QR carries only an identifier (student id / roll number + school name).
-  // Never encode a child's name, phone, guardian or home address: a printed
-  // ID card is easily photographed, and that PII does not belong in a QR code.
-  const data = `Student ID: ${s.id}\nRoll No: ${s.roll}\nSchool: ${DB.settings.schoolName}`;
-  try{ new QRCode(holder, { text: data, width: 120, height: 120, colorDark:'#13233F', colorLight:'#ffffff' }); }
+  try{ new QRCode(holder, { text: studentQrData(s), width: 120, height: 120, colorDark:'#13233F', colorLight:'#ffffff' }); }
   catch(e){ holder.innerHTML = '<span style="font-size:11px;color:var(--slate-soft);">QR code unavailable offline</span>'; }
+}
+// The exact QR payload (v2.3, P1-2): identifier only — student id, roll
+// number and school name. Never a name, phone or address: a printed ID
+// card is easily photographed. The profile QR and the ID-card QR encode
+// the SAME payload.
+function studentQrData(s){
+  return `Student ID: ${s.id}\nRoll No: ${s.roll}\nSchool: ${DB.settings.schoolName}`;
+}
+// Render the same QR the profile shows into a PNG data URL, so it can be
+// embedded in the print window (which has no QRCode library loaded).
+function studentQrDataUrl(s){
+  if(typeof QRCode === 'undefined') return '';
+  try{
+    const holder = document.createElement('div');
+    new QRCode(holder, { text: studentQrData(s), width: 120, height: 120, colorDark:'#13233F', colorLight:'#ffffff' });
+    const canvas = holder.querySelector('canvas');
+    if(canvas) return canvas.toDataURL('image/png');
+    const img = holder.querySelector('img');
+    if(img && img.src) return img.src;
+  }catch(e){}
+  return '';
 }
 let lastGlobalSearchQuery = '';
 function onGlobalSearch(v){
@@ -2302,14 +2593,16 @@ let attDate = null; // selected date (defaults to today) — past dates can be m
 let attTab = 'mark';
 RENDER.attendance = function(){
   if(DB.user.role === 'Parent'){ renderParentAttendance(); return; }
-  if(!attDate) attDate = new Date().toISOString().slice(0,10);
+  if(!attDate) attDate = todayLocalISO(); // v2.3 (P1-1): local day, so marking and the dashboard agree on what "today" is
   const roster = DB.students.filter(s=>s.cls===editingAttClass);
-  const existing = (DB.attendance||[]).find(a=>a.date===attDate && a.cls===editingAttClass);
-  if(existing && existing.records){ attState = {...existing.records}; }
+  // v2.3 (P1-1): merge ALL records for this date+class (last wins per
+  // student) — duplicate rows exist in the wild from double-taps on Save.
+  attState = {};
+  (DB.attendance||[]).filter(a=>a.date===attDate && a.cls===editingAttClass).forEach(a=>{ if(a.records) Object.assign(attState, a.records); });
   roster.forEach(s=>{ if(!attState[s.id]) attState[s.id]='P'; });
   if(attTab==='register'){ renderAttendanceRegister(); return; }
   if(attTab==='unmarked'){ renderUnmarkedView(); return; }
-  const isToday = attDate === new Date().toISOString().slice(0,10);
+  const isToday = attDate === todayLocalISO();
   content().innerHTML = `
   <div class="section-title">${pt('Mark Attendance')}</div>
   <div class="section-sub">${friendlyDate(attDate)}${isToday?' (today)':' — you are marking/correcting a past date'} · Select a class then mark each student.</div>
@@ -2439,8 +2732,15 @@ function renderUnmarkedView(){
     </tbody>
   </table></div>`;
 }
+let saveAttendanceBusy = false;
 async function saveAttendance(){
-  const dateKey = attDate || new Date().toISOString().slice(0,10);
+  // v2.3 (P1-1): double-tap guard — the backend has no uniqueness guard on
+  // attendance, so a second POST would create a duplicate row for the same
+  // class+day and inflate the dashboard count.
+  if(saveAttendanceBusy) return;
+  saveAttendanceBusy = true;
+  try{
+  const dateKey = attDate || todayLocalISO();
   DB.attendance = DB.attendance || [];
   const existing = DB.attendance.find(a=>a.date===dateKey && a.cls===editingAttClass);
   if(existing){
@@ -2454,6 +2754,7 @@ async function saveAttendance(){
   }
   saveDB();
   toast('Attendance saved for Class '+editingAttClass+' ('+friendlyDate(dateKey)+') ✓');
+  } finally { saveAttendanceBusy = false; }
 }
 
 /* ---------------- EXAMS ---------------- */
@@ -2468,11 +2769,11 @@ function rcInit(){
     examId: null,
     examName: 'Mid-Term Exam 2026',
     subjects: [
-      {name:'English', total:100, obtained:0},
-      {name:'Mathematics', total:100, obtained:0},
-      {name:'Science', total:100, obtained:0},
-      {name:'Urdu', total:100, obtained:0},
-      {name:'Islamiat', total:50, obtained:0}
+      {name:'English', total:100, obtained:null},
+      {name:'Mathematics', total:100, obtained:null},
+      {name:'Science', total:100, obtained:null},
+      {name:'Urdu', total:100, obtained:null},
+      {name:'Islamiat', total:50, obtained:null}
     ]
   };
   // v2.1.2: load this student's saved marks right away. Without this the
@@ -2485,6 +2786,24 @@ function rcGrade(pct){
   const bands = gradeScaleBoundaries();
   for(const [min,g] of bands){ if(pct>=min) return {g, c: gradeBadgeClass(g)}; }
   return {g:'F',c:'danger'};
+}
+// --- "No marks yet" model (v2.3, P1-3) ---
+// obtained === null means "no marks entered for this subject" — it must
+// render as "—", never as 0/F. A genuinely entered 0 stays 0 and still
+// grades F. Totals, percentage and overall grade only cover subjects that
+// have marks; with no marks at all they are all "—".
+function rcHasMarks(sub){ return sub && sub.obtained !== null && sub.obtained !== undefined; }
+function rcTotals(){
+  const marked = rcState.subjects.filter(rcHasMarks);
+  const totalPossible = marked.reduce((a,x)=>a+Number(x.total||0),0);
+  const totalObtained = marked.reduce((a,x)=>a+Number(x.obtained||0),0);
+  const pct = (marked.length && totalPossible) ? Math.round((totalObtained/totalPossible)*1000)/10 : null;
+  const overall = pct===null ? null : rcGrade(pct);
+  return { markedCount: marked.length, totalPossible, totalObtained, pct, overall };
+}
+function rcSubjectGrade(sub){
+  if(!rcHasMarks(sub)) return { g:'—', c:'neutral' };
+  return rcGrade(sub.total ? (sub.obtained/sub.total)*100 : 0);
 }
 RENDER.exams = function(){
   // Parents see ONLY their own linked child's result card — no exam cards
@@ -2591,10 +2910,13 @@ function renderResultBuilder(){
   if(!holder) return;
   const isParent = DB.user.role==='Parent';
   const s = DB.students.find(x=>String(x.id)===String(rcState.studentId)) || DB.students[0];
-  const totalPossible = rcState.subjects.reduce((a,x)=>a+Number(x.total||0),0);
-  const totalObtained = rcState.subjects.reduce((a,x)=>a+Number(x.obtained||0),0);
-  const pct = totalPossible ? Math.round((totalObtained/totalPossible)*1000)/10 : 0;
-  const overall = rcGrade(pct);
+  // v2.3 (P1-3): totals cover only subjects with marks; with none entered
+  // they are all "—" instead of 0/450, 0%, F.
+  const t = rcTotals();
+  const totalPossible = t.totalPossible;
+  const totalObtained = t.totalObtained;
+  const pct = t.pct;
+  const overall = t.overall;
 
   holder.innerHTML = `
   <div class="card" style="margin-top:18px;">
@@ -2619,31 +2941,31 @@ function renderResultBuilder(){
       <thead><tr><th>Subject</th><th style="width:110px;">Total Marks</th><th style="width:110px;">Obtained</th><th>Grade</th>${isParent?'':'<th></th>'}</tr></thead>
       <tbody>
         ${rcState.subjects.map((sub,i)=>{
-          const g = rcGrade(sub.total ? (sub.obtained/sub.total)*100 : 0);
+          const g = rcSubjectGrade(sub);
           if(isParent){
             return `<tr>
             <td>${escapeHtml(sub.name)}</td>
             <td class="tabular">${sub.total}</td>
-            <td class="tabular">${sub.obtained}</td>
+            <td class="tabular">${rcHasMarks(sub)?sub.obtained:'—'}</td>
             <td><span class="badge ${g.c}">${g.g}</span></td>
           </tr>`;
           }
           return `<tr>
             <td><input style="width:100%;border:1px solid var(--line);border-radius:6px;padding:6px 8px;font-size:13px;" value="${escapeHtml(sub.name)}" oninput="rcState.subjects[${i}].name=this.value"></td>
-            <td><input type="number" class="tabular" style="width:100%;border:1px solid var(--line);border-radius:6px;padding:6px 8px;font-size:13px;" value="${escapeHtml(sub.total)}" oninput="rcState.subjects[${i}].total=Number(this.value)||0;rcRefreshTotals();"></td>
-            <td><input type="number" class="tabular" style="width:100%;border:1px solid var(--line);border-radius:6px;padding:6px 8px;font-size:13px;" value="${escapeHtml(sub.obtained)}" oninput="rcValidateObtained(${i},this);"></td>
+            <td><input type="text" inputmode="decimal" class="tabular" style="width:100%;border:1px solid var(--line);border-radius:6px;padding:6px 8px;font-size:13px;" value="${escapeHtml(sub.total)}" oninput="rcState.subjects[${i}].total=numOr(parseNum(this.value),0);rcRefreshTotals();"></td>
+            <td><input type="text" inputmode="decimal" class="tabular" style="width:100%;border:1px solid var(--line);border-radius:6px;padding:6px 8px;font-size:13px;" value="${rcHasMarks(sub)?escapeHtml(sub.obtained):''}" placeholder="—" oninput="rcValidateObtained(${i},this);"></td>
             <td><span class="badge ${g.c}" id="rcGrade_${i}">${g.g}</span></td>
             <td><button class="icon-btn" aria-label="Remove subject" onclick="rcState.subjects.splice(${i},1);renderResultBuilder();">${icon('trash')}</button></td>
           </tr>`;
         }).join('')}
       </tbody>
     </table></div>
-    ${isParent ? '' : `<button class="btn btn-ghost btn-sm" style="margin-top:10px;" onclick="rcState.subjects.push({name:'New Subject',total:100,obtained:0});renderResultBuilder();">${icon('plus')} Add Subject</button>`}
+    ${isParent ? '' : `<button class="btn btn-ghost btn-sm" style="margin-top:10px;" onclick="rcState.subjects.push({name:'New Subject',total:100,obtained:null});renderResultBuilder();">${icon('plus')} Add Subject</button>`}
 
     <div class="grid g3" style="margin-top:16px;">
-      <div class="card" style="box-shadow:none;border-style:dashed;"><h3>Total</h3><div class="stat-num tabular" style="font-size:22px;" id="rcStatTotal">${totalObtained} / ${totalPossible}</div></div>
-      <div class="card" style="box-shadow:none;border-style:dashed;"><h3>Percentage</h3><div class="stat-num tabular" style="font-size:22px;" id="rcStatPct">${pct}%</div></div>
-      <div class="card" style="box-shadow:none;border-style:dashed;"><h3>Overall Grade</h3><div class="stat-num" style="font-size:22px;"><span class="badge ${overall.c}" id="rcStatGrade" style="font-size:16px;padding:4px 14px;">${overall.g}</span></div></div>
+      <div class="card" style="box-shadow:none;border-style:dashed;"><h3>Total</h3><div class="stat-num tabular" style="font-size:22px;" id="rcStatTotal">${t.markedCount ? totalObtained+' / '+totalPossible : '—'}</div></div>
+      <div class="card" style="box-shadow:none;border-style:dashed;"><h3>Percentage</h3><div class="stat-num tabular" style="font-size:22px;" id="rcStatPct">${pct===null?'—':pct+'%'}</div></div>
+      <div class="card" style="box-shadow:none;border-style:dashed;"><h3>Overall Grade</h3><div class="stat-num" style="font-size:22px;"><span class="badge ${overall?overall.c:'neutral'}" id="rcStatGrade" style="font-size:16px;padding:4px 14px;">${overall?overall.g:'—'}</span></div></div>
     </div>
 
     <div style="display:flex;gap:10px;flex-wrap:wrap;margin-top:18px;">
@@ -2688,8 +3010,10 @@ function buildForExam(examId){
 }
 function rcValidateObtained(i, input){
   if(!rcState || !rcState.subjects || !rcState.subjects[i]) return;
-  const total = Number(rcState.subjects[i].total)||0;
-  let val = Number(input.value)||0;
+  // Clearing the field means "no marks entered" — not a zero (v2.3, P1-3).
+  if(input.value === '' || input.value === null){ rcState.subjects[i].obtained = null; rcRefreshTotals(); return; }
+  const total = numOr(rcState.subjects[i].total, 0);
+  let val = numOr(parseNum(input.value), 0);
   if(val > total){
     toast('⚠️ Obtained marks cannot exceed total marks ('+total+')');
     val = total;
@@ -2709,17 +3033,19 @@ function rcRefreshTotals(){
   const holder = document.getElementById('resultBuilderCard');
   if(!holder || !rcState) return;
   const s = DB.students.find(x=>String(x.id)===String(rcState.studentId)) || DB.students[0];
-  const totalPossible = rcState.subjects.reduce((a,x)=>a+Number(x.total||0),0);
-  const totalObtained = rcState.subjects.reduce((a,x)=>a+Number(x.obtained||0),0);
-  const pct = totalPossible ? Math.round((totalObtained/totalPossible)*1000)/10 : 0;
-  const overall = rcGrade(pct);
+  // v2.3 (P1-3): totals cover only subjects with marks.
+  const tt = rcTotals();
+  const totalPossible = tt.totalPossible;
+  const totalObtained = tt.totalObtained;
+  const pct = tt.pct;
+  const overall = tt.overall;
   rcState.subjects.forEach((sub,i)=>{
     const badge = document.getElementById('rcGrade_'+i);
-    if(badge){ const g = rcGrade(sub.total ? (sub.obtained/sub.total)*100 : 0); badge.className = 'badge '+g.c; badge.textContent = g.g; }
+    if(badge){ const g = rcSubjectGrade(sub); badge.className = 'badge '+g.c; badge.textContent = g.g; }
   });
-  const t = document.getElementById('rcStatTotal'); if(t) t.textContent = totalObtained+' / '+totalPossible;
-  const p = document.getElementById('rcStatPct'); if(p) p.textContent = pct+'%';
-  const gr = document.getElementById('rcStatGrade'); if(gr){ gr.className = 'badge '+overall.c; gr.textContent = overall.g; }
+  const t = document.getElementById('rcStatTotal'); if(t) t.textContent = tt.markedCount ? totalObtained+' / '+totalPossible : '—';
+  const p = document.getElementById('rcStatPct'); if(p) p.textContent = pct===null ? '—' : pct+'%';
+  const gr = document.getElementById('rcStatGrade'); if(gr){ gr.className = 'badge '+(overall?overall.c:'neutral'); gr.textContent = overall?overall.g:'—'; }
   const printable = document.getElementById('rcPrintable');
   if(printable && s) printable.innerHTML = rcBuildLetterheadHTML(s, totalObtained, totalPossible, pct, overall);
 }
@@ -2728,6 +3054,10 @@ async function saveResultCard(){
   const s = DB.students.find(x=>String(x.id)===String(rcState.studentId));
   if(!s){ toast('Select a student first'); return; }
   for(const sub of rcState.subjects){
+    // v2.3 (P1-3): a subject with no marks entered is skipped entirely —
+    // no row is created, so it can never render as 0/F. (Clearing a field
+    // that already has a saved row leaves that saved row untouched.)
+    if(!rcHasMarks(sub)) continue;
     if(Number(sub.obtained) > Number(sub.total)){
       toast('⚠️ "'+sub.name+'" — obtained ('+sub.obtained+') is more than total ('+sub.total+'). Fix it before saving.');
       return;
@@ -2735,6 +3065,7 @@ async function saveResultCard(){
   }
   let saved = 0;
   for(const sub of rcState.subjects){
+    if(!rcHasMarks(sub)) continue;
     const pct = sub.total ? (sub.obtained/sub.total)*100 : 0;
     const grade = rcGrade(pct).g;
     const existing = (DB.results||[]).find(r=>String(r.studentId)===String(s.id) && String(r.subject)===String(sub.name) && (String(r.examId)===String(rcExamKey()) || r.examName===rcState.examName));
@@ -2815,13 +3146,13 @@ function openClassMarksEntry(examId){
       <div style="font-size:12.5px;color:var(--slate-soft);margin-bottom:12px;">One row per student, one column per subject. Totals default to 100 — change them per subject below. Obtained marks can never exceed the total.</div>
       <div class="field"><label>Subjects (comma-separated)</label><input id="cmSubjects" value="${escapeHtml(classMarksSubjects.join(', '))}" onchange="classMarksSubjects=this.value.split(',').map(x=>x.trim()).filter(Boolean);openClassMarksEntry('${e.id}');"></div>
       <div class="table-wrap"><table style="min-width:520px;">
-        <thead><tr><th>Student</th>${classMarksSubjects.map((sub,i)=>`<th>${escapeHtml(sub)}<br><input type="number" value="100" id="cmTotal_${i}" style="width:56px;border:1px solid var(--line);border-radius:5px;padding:3px 5px;font-size:11px;" title="Total marks"></th>`).join('')}</tr></thead>
+        <thead><tr><th>Student</th>${classMarksSubjects.map((sub,i)=>`<th>${escapeHtml(sub)}<br><input type="text" inputmode="decimal" value="100" id="cmTotal_${i}" style="width:56px;border:1px solid var(--line);border-radius:5px;padding:3px 5px;font-size:11px;" title="Total marks"></th>`).join('')}</tr></thead>
         <tbody>
           ${roster.map(st=>{
             const marks = (DB.results||[]).filter(r=>String(r.studentId)===String(st.id) && (String(r.examId)===String(examId) || r.examName===e.name));
             return `<tr><td>${escapeHtml(st.name)} <span style="color:var(--slate-soft);font-size:11px;">(${escapeHtml(st.roll)})</span></td>${classMarksSubjects.map((sub,i)=>{
               const m = marks.find(r=>r.subject===sub);
-              return `<td><input type="number" id="cm_${st.id}_${i}" value="${escapeHtml(m?m.obtained:'')}" placeholder="—" style="width:56px;border:1px solid var(--line);border-radius:5px;padding:5px;font-size:12px;"></td>`;
+              return `<td><input type="text" inputmode="decimal" id="cm_${st.id}_${i}" value="${escapeHtml(m?m.obtained:'')}" placeholder="—" style="width:56px;border:1px solid var(--line);border-radius:5px;padding:5px;font-size:12px;"></td>`;
             }).join('')}</tr>`;
           }).join('') || '<tr><td colspan="6" style="text-align:center;padding:20px;color:var(--slate-soft);">No students in this class.</td></tr>'}
         </tbody>
@@ -2840,8 +3171,9 @@ async function saveClassMarks(examId){
     for(let i=0;i<classMarksSubjects.length;i++){
       const input = document.getElementById('cm_'+st.id+'_'+i);
       if(!input || input.value==='') continue;
-      const total = Number(document.getElementById('cmTotal_'+i).value)||100;
-      const obtained = Number(input.value)||0;
+      const total = numOr(parseNum(document.getElementById('cmTotal_'+i).value), 100);
+      const obtained = parseNum(input.value);
+      if(!Number.isFinite(obtained)){ toast('⚠️ '+st.name+' — '+classMarksSubjects[i]+': "'+input.value+'" is not a number. Not saved.'); skipped++; continue; }
       if(obtained > total){ toast('⚠️ '+st.name+' — '+classMarksSubjects[i]+': obtained ('+obtained+') exceeds total ('+total+'). Not saved.'); skipped++; continue; }
       const grade = rcGrade(total ? obtained/total*100 : 0).g;
       const existing = (DB.results||[]).find(r=>String(r.studentId)===String(st.id) && r.subject===classMarksSubjects[i] && (String(r.examId)===String(examId) || r.examName===e.name));
@@ -2895,11 +3227,12 @@ function rcBuildLetterheadHTML(s, totalObtained, totalPossible, pct, overall){
         </tr></thead>
         <tbody>
           ${rcState.subjects.map(sub=>{
-            const g = rcGrade(sub.total ? (sub.obtained/sub.total)*100 : 0);
+            // v2.3 (P1-3): no marks entered renders as "—", never 0/F.
+            const g = rcSubjectGrade(sub);
             return `<tr>
               <td style="border:1px solid #ddd;padding:7px 10px;">${escapeHtml(sub.name)}</td>
               <td style="border:1px solid #ddd;padding:7px 10px;text-align:center;">${sub.total}</td>
-              <td style="border:1px solid #ddd;padding:7px 10px;text-align:center;">${sub.obtained}</td>
+              <td style="border:1px solid #ddd;padding:7px 10px;text-align:center;">${rcHasMarks(sub)?sub.obtained:'—'}</td>
               <td style="border:1px solid #ddd;padding:7px 10px;text-align:center;font-weight:700;">${g.g}</td>
             </tr>`;
           }).join('')}
@@ -2909,15 +3242,15 @@ function rcBuildLetterheadHTML(s, totalObtained, totalPossible, pct, overall){
       <div style="display:flex;gap:14px;margin-bottom:26px;">
         <div style="flex:1;background:#f4f1e8;border-radius:8px;padding:12px;text-align:center;">
           <div style="font-size:10.5px;color:#888;text-transform:uppercase;">Total Marks</div>
-          <div style="font-size:18px;font-weight:800;color:${set.primary};">${totalObtained} / ${totalPossible}</div>
+          <div style="font-size:18px;font-weight:800;color:${set.primary};">${pct===null?'—':totalObtained+' / '+totalPossible}</div>
         </div>
         <div style="flex:1;background:#f4f1e8;border-radius:8px;padding:12px;text-align:center;">
           <div style="font-size:10.5px;color:#888;text-transform:uppercase;">Percentage</div>
-          <div style="font-size:18px;font-weight:800;color:${set.primary};">${pct}%</div>
+          <div style="font-size:18px;font-weight:800;color:${set.primary};">${pct===null?'—':pct+'%'}</div>
         </div>
         <div style="flex:1;background:#f4f1e8;border-radius:8px;padding:12px;text-align:center;">
           <div style="font-size:10.5px;color:#888;text-transform:uppercase;">Overall Grade</div>
-          <div style="font-size:18px;font-weight:800;color:${set.primary};">${overall.g}</div>
+          <div style="font-size:18px;font-weight:800;color:${set.primary};">${overall?overall.g:'—'}</div>
         </div>
       </div>
 
@@ -2932,11 +3265,9 @@ function rcBuildLetterheadHTML(s, totalObtained, totalPossible, pct, overall){
 
 function rcPrint(){
   const s = DB.students.find(x=>String(x.id)===String(rcState.studentId));
-  const totalPossible = rcState.subjects.reduce((a,x)=>a+Number(x.total||0),0);
-  const totalObtained = rcState.subjects.reduce((a,x)=>a+Number(x.obtained||0),0);
-  const pct = totalPossible ? Math.round((totalObtained/totalPossible)*1000)/10 : 0;
-  const overall = rcGrade(pct);
-  const html = rcBuildLetterheadHTML(s, totalObtained, totalPossible, pct, overall);
+  // v2.3 (P1-3): totals cover only subjects with marks.
+  const t = rcTotals();
+  const html = rcBuildLetterheadHTML(s, t.totalObtained, t.totalPossible, t.pct, t.overall);
   const w = window.open('', '_blank', 'width=700,height=850');
   w.document.write(`<html><head><title>Result Card — ${s?escapeHtml(s.name):''}</title></head><body>${html}</body></html>`);
   w.document.close();
@@ -3024,9 +3355,10 @@ async function saveExam(){
 let currentTtClass = '8';
 let workingTtGrid = null;
 let workingTtRecordId = null;
+let workingTtClass = null; // the class workingTtGrid currently holds (saved state + any unsaved edits)
 // A class with no saved timetable shows an empty state — never invented lessons (B17).
 function defaultTimetableGrid(){ return []; }
-RENDER.timetable = function(){
+RENDER.timetable = function(forceReload){
   let lockedClass = null;
   if(DB.user.role === 'Parent'){
     const child = DB.students.find(x=>String(x.id)===String(DB.user.linkedStudentId));
@@ -3036,9 +3368,17 @@ RENDER.timetable = function(){
   }
   if(lockedClass) currentTtClass = lockedClass;
 
-  const existing = (DB.timetables||[]).find(t=>t.cls===currentTtClass);
-  workingTtGrid = existing ? JSON.parse(JSON.stringify(existing.grid||[])) : defaultTimetableGrid();
-  workingTtRecordId = existing ? existing.id : null;
+  // Only reload the working grid from the saved record when the class actually
+  // changed, on first render, or after a confirmed save (forceReload). The old
+  // code reloaded on EVERY render — and refreshTtGrid() re-renders when the
+  // grid was empty — so the first "Add Period" was wiped before it ever
+  // showed, and saving then stored an empty grid while toasting success (v2.3).
+  if(forceReload || workingTtClass !== currentTtClass || workingTtGrid === null){
+    const existing = (DB.timetables||[]).find(t=>t.cls===currentTtClass);
+    workingTtGrid = existing ? JSON.parse(JSON.stringify(existing.grid||[])) : defaultTimetableGrid();
+    workingTtRecordId = existing ? existing.id : null;
+    workingTtClass = currentTtClass;
+  }
   const canEdit = ['Admin','Teacher'].includes(DB.user.role);
   content().innerHTML = `
   <div class="section-title">Weekly Timetable</div>
@@ -3077,8 +3417,11 @@ function renderTtGridHtml(canEdit){
 }
 function refreshTtGrid(){
   const holder = document.getElementById('ttGridHolder');
-  if(holder) holder.innerHTML = renderTtGridHtml(true);
-  else RENDER.timetable(); // grid was empty — re-render the whole view so the empty state disappears
+  // Re-render the whole view when the grid is empty (or was never rendered),
+  // so the empty state appears/disappears correctly. This is safe now that
+  // RENDER.timetable() preserves the working grid for the current class.
+  if(holder && workingTtGrid.length) holder.innerHTML = renderTtGridHtml(true);
+  else RENDER.timetable();
 }
 function openEditTtCell(ri,ci){
   const cell = workingTtGrid[ri].cells[ci];
@@ -3132,7 +3475,7 @@ function deleteTtRow(ri){
   toast('Period removed — click "Save Changes" to make it permanent');
 }
 function addTtRow(){
-  workingTtGrid.push({ time:'New Period', cells: DB.ttDays.map(()=>({subject:'Break',room:''})) });
+  workingTtGrid.push({ time:'New Period', cells: DB.ttDays.map(()=>({subject:'Break',room:'',teacher:''})) });
   refreshTtGrid();
   toast('New period added at the bottom — click its time to set it, then Save Changes');
 }
@@ -3158,15 +3501,42 @@ function timetableConflicts(){
 async function saveTimetable(){
   const conflicts = timetableConflicts();
   if(conflicts.length && !confirm('Possible timetable clash:\n\n'+conflicts.join('\n')+'\n\nSave anyway?')) return;
+  // An empty grid is not a timetable. With no saved record there is nothing
+  // to save — say so instead of toasting success for an empty save (v2.3:
+  // that false success is exactly what the old code did). With a saved
+  // record, an emptied grid means "clear it": delete the record so the empty
+  // state is literally true, instead of a saved-but-empty row that still
+  // renders as "No timetable saved yet".
+  if(!workingTtGrid.length){
+    if(!workingTtRecordId){ toast('Add at least one period before saving'); return; }
+    const removed = await apiRemove('timetables', workingTtRecordId);
+    if(!removed) return; // apiRemove already toasted the failure
+    DB.timetables = DB.timetables.filter(t=>String(t.id)!==String(workingTtRecordId));
+    workingTtRecordId = null;
+    if(!cloudMode) saveDB();
+    RENDER.timetable(true);
+    toast('Timetable cleared for Class '+currentTtClass);
+    return;
+  }
+  // Only toast success after the write is confirmed. apiCreate/apiUpdate
+  // already toast (and return null/false) on failure — never claim a save
+  // that did not happen.
+  let ok = false;
   if(workingTtRecordId){
-    await apiUpdate('timetables', workingTtRecordId, { cls: currentTtClass, grid: workingTtGrid });
-    const rec = DB.timetables.find(t=>t.id===workingTtRecordId);
-    if(rec) rec.grid = workingTtGrid;
+    ok = await apiUpdate('timetables', workingTtRecordId, { cls: currentTtClass, grid: workingTtGrid });
+    if(ok){
+      const rec = DB.timetables.find(t=>String(t.id)===String(workingTtRecordId));
+      if(rec) rec.grid = JSON.parse(JSON.stringify(workingTtGrid));
+    }
   } else {
     const row = await apiCreate('timetables', { cls: currentTtClass, grid: workingTtGrid });
-    if(row){ DB.timetables.push(row); workingTtRecordId = row.id; }
+    if(row){ DB.timetables.push(row); workingTtRecordId = row.id; ok = true; }
   }
+  if(!ok) return;
   if(!cloudMode) saveDB();
+  // Re-render from the saved record, so the page shows the saved truth —
+  // not just the in-memory grid — and a reload shows the same periods.
+  RENDER.timetable(true);
   toast('Timetable saved for Class '+currentTtClass+' ✓');
 }
 
@@ -3180,8 +3550,9 @@ RENDER.fees = function(){
   const scopedStudents = isParent ? DB.students.filter(s=>String(s.id)===String(DB.user.linkedStudentId)) : DB.students;
   const scopedFees = isParent ? DB.fees.filter(f=>String(f.studentId)===String(DB.user.linkedStudentId)) : DB.fees;
   const childName = isParent && scopedStudents[0] ? scopedStudents[0].name : '';
-  const totalDue = scopedStudents.reduce((a,s)=>a+(Number(s.dues)||0),0);
+  const totalDue = scopedStudents.reduce((a,s)=>a+studentDues(s),0);
   const thisMonthKey = new Date().getFullYear()+'-'+String(new Date().getMonth()+1).padStart(2,'0');
+  const currentMonthLabel = new Date().toLocaleDateString('en-GB',{month:'long',year:'numeric'});
   const totalCollected = scopedFees.filter(f=>monthKeyOf(f.date)===thisMonthKey).reduce((a,f)=>a+(Number(f.paid)||0),0);
   const totalCollectedAllTime = scopedFees.reduce((a,f)=>a+(Number(f.paid)||0),0);
   const totalExpenses = DB.expenses.reduce((a,e)=>a+e.amount,0);
@@ -3221,7 +3592,7 @@ RENDER.fees = function(){
       `).join('')}
     </div>
     <div class="spacer"></div>
-    ${['Admin','Accountant'].includes(DB.user.role) ? `<button class="btn btn-gold" onclick="openCollectFee()">${icon('plus')} Collect Fee</button>` : ''}
+    ${['Admin','Accountant'].includes(DB.user.role) ? `<select id="genBillMonth" title="Month to generate bills for" style="padding:7px 10px;border:1px solid var(--line);border-radius:8px;background:#fff;font-size:13px;">${feeMonthOptions().map(m=>`<option value="${m}" ${m===currentMonthLabel?'selected':''}>${m}</option>`).join('')}</select> <button class="btn btn-ghost" onclick="onGenerateBills()">${icon('plus')} Generate Bills</button> <button class="btn btn-gold" onclick="openCollectFee()">${icon('plus')} Collect Fee</button>` : ''}
   </div>
   <div class="table-wrap"><table>
     <thead><tr><th>Student</th><th>Month</th><th>Due Date</th><th>Amount</th><th>Paid</th><th>Balance</th><th>Method</th><th>Paid On</th><th>Status</th>${['Admin','Accountant'].includes(DB.user.role)?'<th></th>':''}</tr></thead>
@@ -3319,10 +3690,10 @@ RENDER.fees = function(){
   <div class="table-wrap"><table>
     <thead><tr><th>Student</th><th>Class</th><th>Dues</th><th></th></tr></thead>
     <tbody>
-      ${DB.students.filter(s=>s.dues>0).sort((a,b)=>b.dues-a.dues).map(s=>`<tr>
+      ${defaultersList(DB.students).map(s=>`<tr>
         <td><span class="avatar-sm">${initials(s.name)}</span>${escapeHtml(s.name)}</td>
         <td>${escapeHtml(s.cls)}-${escapeHtml(s.sec)}</td>
-        <td class="tabular" style="color:var(--danger);font-weight:700;">${fmt(s.dues)}</td>
+        <td class="tabular" style="color:var(--danger);font-weight:700;">${fmt(studentDues(s))}</td>
         <td style="white-space:nowrap;"><button class="btn btn-ghost btn-sm" onclick="printFeeChallan('${s.id}','${new Date().toLocaleDateString('en-GB',{month:'long',year:'numeric'})}')">Challan</button> <button class="btn btn-gold btn-sm" onclick="sendFeeReminder('${s.id}')">Remind</button></td>
       </tr>`).join('') || `<tr><td colspan="4" style="text-align:center;padding:20px;color:var(--slate-soft);">No defaulters — everyone is paid up ✓</td></tr>`}
     </tbody>
@@ -3330,16 +3701,16 @@ RENDER.fees = function(){
   `}
 
   ${isParent ? '' : `
-  <div class="toolbar" style="margin-top:26px;"><h2 style="margin:0;font-family:'Fraunces';font-size:18px;color:var(--ink);">Fee Reminders</h2><div class="spacer"></div><span class="badge warn">${DB.students.filter(s=>s.dues>0).length} pending</span></div>
+  <div class="toolbar" style="margin-top:26px;"><h2 style="margin:0;font-family:'Fraunces';font-size:18px;color:var(--ink);">Fee Reminders</h2><div class="spacer"></div><span class="badge warn">${defaultersList(DB.students).length} pending</span></div>
   <div class="section-sub" style="margin-top:2px;">One tap sends a ready-made WhatsApp message to the parent — free, no SMS gateway needed.</div>
   <div class="table-wrap"><table>
     <thead><tr><th>Student</th><th>Parent</th><th>Phone</th><th>Dues</th><th></th></tr></thead>
     <tbody>
-      ${DB.students.filter(s=>s.dues>0).map(s=>`<tr>
+      ${defaultersList(DB.students).map(s=>`<tr>
         <td><span class="avatar-sm">${initials(s.name)}</span>${escapeHtml(s.name)} <span style="color:var(--slate-soft);font-size:11.5px;">(${escapeHtml(s.cls)}-${escapeHtml(s.sec)})</span></td>
         <td>${escapeHtml(s.parent)}</td>
         <td class="tabular">${escapeHtml(s.phone)}</td>
-        <td class="tabular" style="color:var(--danger);font-weight:700;">${fmt(s.dues)}</td>
+        <td class="tabular" style="color:var(--danger);font-weight:700;">${fmt(studentDues(s))}</td>
         <td><button class="btn btn-gold btn-sm" onclick="sendFeeReminder('${s.id}')">${icon('notices')} Remind on WhatsApp</button></td>
       </tr>`).join('') || `<tr><td colspan="5" style="text-align:center;padding:20px;color:var(--slate-soft);">No pending dues — everyone is paid up ✓</td></tr>`}
     </tbody>
@@ -3361,6 +3732,9 @@ RENDER.fees = function(){
   </table></div>
   `}
   `;
+  // v2.3 safe fallback: fill any missing bills for the current month (see
+  // maybeAutoGenerateBills). Runs after render so the page never blocks on it.
+  maybeAutoGenerateBills();
 };
 /* ---------------- FEE RECEIPT + CHALLAN (P0-5) ---------------- */
 function monthIndexOfLabel(monthLabel){
@@ -3498,12 +3872,12 @@ function openFeeStructure(cls){
     <div class="modal-head"><h3>Fee Structure — Class ${escapeHtml(cls)}</h3><button class="close-x" onclick="closeModal()" aria-label="Close">✕</button></div>
     <div class="modal-body">
       <div class="grid g2">
-        <div class="field"><label>Tuition / month (PKR)</label><input type="number" id="fsTuition" value="${escapeHtml(fs.tuition||'')}"></div>
-        <div class="field"><label>Admission — one-time (PKR)</label><input type="number" id="fsAdmission" value="${escapeHtml(fs.admission||'')}"></div>
-        <div class="field"><label>Exam fee (PKR)</label><input type="number" id="fsExam" value="${escapeHtml(fs.exam||'')}"></div>
-        <div class="field"><label>Transport / month (PKR)</label><input type="number" id="fsTransport" value="${escapeHtml(fs.transport||'')}"></div>
-        <div class="field"><label>Late fine (PKR, after the 10th)</label><input type="number" id="fsLateFine" value="${escapeHtml(fs.lateFine||'')}"></div>
-        <div class="field"><label>Instalments allowed</label><input type="number" id="fsInstalments" value="${escapeHtml(fs.instalments||1)}" min="1" max="12"></div>
+        <div class="field"><label>Tuition / month (PKR)</label><input type="text" inputmode="decimal" id="fsTuition" value="${escapeHtml(fs.tuition||'')}"></div>
+        <div class="field"><label>Admission — one-time (PKR)</label><input type="text" inputmode="decimal" id="fsAdmission" value="${escapeHtml(fs.admission||'')}"></div>
+        <div class="field"><label>Exam fee (PKR)</label><input type="text" inputmode="decimal" id="fsExam" value="${escapeHtml(fs.exam||'')}"></div>
+        <div class="field"><label>Transport / month (PKR)</label><input type="text" inputmode="decimal" id="fsTransport" value="${escapeHtml(fs.transport||'')}"></div>
+        <div class="field"><label>Late fine (PKR, after the 10th)</label><input type="text" inputmode="decimal" id="fsLateFine" value="${escapeHtml(fs.lateFine||'')}"></div>
+        <div class="field"><label>Instalments allowed</label><input type="text" inputmode="decimal" id="fsInstalments" value="${escapeHtml(fs.instalments||1)}" min="1" max="12"></div>
       </div>
       <div style="font-size:12px;color:var(--slate-soft);line-height:1.6;">Saved for the whole school — it syncs to every device in cloud mode (this device only in demo mode). The late fine appears on challans once the due date has passed.</div>
     </div>
@@ -3511,14 +3885,18 @@ function openFeeStructure(cls){
   `);
 }
 function saveFeeStructure(cls){
+  // v2.3: readNum() parses "6,000" to 6000; text that does not parse stops
+  // the save instead of silently storing 0 for a fee.
+  const badFs = ['fsTuition','fsAdmission','fsExam','fsTransport','fsLateFine','fsInstalments'].find(id=>Number.isNaN(readNum(id, 0)));
+  if(badFs){ toast('Enter valid numbers in the fee structure (e.g. 5000)'); return; }
   const rec = {
     cls,
-    tuition: Number(document.getElementById('fsTuition').value)||0,
-    admission: Number(document.getElementById('fsAdmission').value)||0,
-    exam: Number(document.getElementById('fsExam').value)||0,
-    transport: Number(document.getElementById('fsTransport').value)||0,
-    lateFine: Number(document.getElementById('fsLateFine').value)||0,
-    instalments: Math.max(1, Number(document.getElementById('fsInstalments').value)||1)
+    tuition: readNum('fsTuition', 0),
+    admission: readNum('fsAdmission', 0),
+    exam: readNum('fsExam', 0),
+    transport: readNum('fsTransport', 0),
+    lateFine: readNum('fsLateFine', 0),
+    instalments: Math.max(1, readNum('fsInstalments', 1))
   };
   DB.feeStructure = DB.feeStructure||[];
   const i = DB.feeStructure.findIndex(x=>x.cls===cls);
@@ -3528,10 +3906,10 @@ function saveFeeStructure(cls){
   saveCloudSettings().then(ok=>{ if(ok) toast('Fee structure saved for Class '+cls+' ✓'); });
 }
 function defaulterReminderText(s){
-  return `Assalam-o-Alaikum ${s.parent},\n\nThis is a gentle reminder from *${DB.settings.schoolName}* that ${s.name}'s (Class ${s.cls}-${s.sec}, Roll ${s.roll}) school fee of *${fmt(s.dues)}* is currently pending. Fees are due by the *1st of every month*.\n\nKindly clear the dues at your earliest convenience. For any questions, contact us at ${DB.settings.contact}.\n\nJazakAllah Khair.`;
+  return `Assalam-o-Alaikum ${s.parent},\n\nThis is a gentle reminder from *${DB.settings.schoolName}* that ${s.name}'s (Class ${s.cls}-${s.sec}, Roll ${s.roll}) school fee of *${fmt(studentDues(s))}* is currently pending. Fees are due by the *1st of every month*.\n\nKindly clear the dues at your earliest convenience. For any questions, contact us at ${DB.settings.contact}.\n\nJazakAllah Khair.`;
 }
 function bulkRemindDefaulters(){
-  const list = DB.students.filter(s=>s.dues>0);
+  const list = defaultersList(DB.students);
   if(!list.length){ toast('No defaulters to remind'); return; }
   let opened = 0, skipped = 0;
   list.forEach((s, i)=>{
@@ -3545,7 +3923,7 @@ function bulkRemindDefaulters(){
   toast('Opening '+opened+' WhatsApp chats'+(skipped?(' — '+skipped+' skipped (no valid phone)'):'')+'. If your browser blocks the extra tabs, use "Copy all reminders" instead.');
 }
 function copyAllReminders(){
-  const list = DB.students.filter(s=>s.dues>0);
+  const list = defaultersList(DB.students);
   if(!list.length){ toast('No defaulters to remind'); return; }
   const text = list.map(s=>defaulterReminderText(s)).join('\n\n— — —\n\n');
   if(navigator.clipboard && navigator.clipboard.writeText){
@@ -3560,7 +3938,7 @@ function openAddExpense(){
       <div class="field"><label>Title</label><input id="expTitle" placeholder="e.g. Gas Bill — July"></div>
       <div class="grid g2">
         <div class="field"><label>Category</label><select id="expCat"><option>Utilities</option><option>Payroll</option><option>Supplies</option><option>Maintenance</option><option>Transport</option><option>Other</option></select></div>
-        <div class="field"><label>Amount (PKR)</label><input type="number" id="expAmount" placeholder="15000"></div>
+        <div class="field"><label>Amount (PKR)</label><input type="text" inputmode="decimal" id="expAmount" placeholder="15000"></div>
       </div>
     </div>
     <div class="modal-foot"><button class="btn btn-ghost" onclick="closeModal()">Cancel</button><button class="btn btn-primary" style="width:auto;" onclick="saveExpense()">Save Expense</button></div>
@@ -3568,8 +3946,8 @@ function openAddExpense(){
 }
 async function saveExpense(){
   const title = document.getElementById('expTitle').value.trim();
-  const amt = Number(document.getElementById('expAmount').value)||0;
-  if(!title || amt<=0){toast('Enter a title and valid amount');return;}
+  const amt = readNum('expAmount', 0);
+  if(!title || !Number.isFinite(amt) || amt<=0){toast('Enter a title and valid amount');return;}
   const row = await apiCreate('expenses', {title,category:document.getElementById('expCat').value,amount:amt,date:new Date().toISOString().slice(0,10)});
   if(!row) return;
   DB.expenses.push(row);
@@ -3585,7 +3963,7 @@ function openAddRegistration(){
         <select id="regStudent">${DB.students.map(s=>`<option value="${s.id}">${escapeHtml(s.name)} (${escapeHtml(s.roll)})</option>`).join('')}</select>
       </div>
       <div class="grid g2">
-        <div class="field"><label>Amount (PKR)</label><input type="number" id="regAmount" placeholder="3000"></div>
+        <div class="field"><label>Amount (PKR)</label><input type="text" inputmode="decimal" id="regAmount" placeholder="3000"></div>
         <div class="field"><label>Method</label><select id="regMethod"><option>Cash</option><option>Bank</option><option>JazzCash</option><option>EasyPaisa</option></select></div>
       </div>
       <div class="field"><label>Note (optional)</label><input id="regNote" placeholder="e.g. New admission"></div>
@@ -3595,8 +3973,8 @@ function openAddRegistration(){
 }
 async function saveRegistration(){
   const studentId = document.getElementById('regStudent').value;
-  const amt = Number(document.getElementById('regAmount').value)||0;
-  if(amt<=0){ toast('Enter a valid amount'); return; }
+  const amt = readNum('regAmount', 0);
+  if(!Number.isFinite(amt) || amt<=0){ toast('Enter a valid amount'); return; }
   const stu = DB.students.find(s=>String(s.id)===String(studentId));
   const payload = { studentId: stu.id, amount:amt, date:new Date().toISOString().slice(0,10), method:document.getElementById('regMethod').value, note:document.getElementById('regNote').value||'' };
   const row = await apiCreate('registrations', payload);
@@ -3606,6 +3984,108 @@ async function saveRegistration(){
 }
 async function deleteRegistration(id){ if(!confirm('Delete this registration fee record?')) return; await apiRemove('registrations', id); DB.registrations = DB.registrations.filter(r=>String(r.id)!==String(id)); RENDER.fees(); if(!cloudMode) saveDB(); toast('Registration record removed'); }
 
+/* ---------------- MONTHLY FEE BILLING (v2.3, P0-1 fix) ----------------
+   The bug: a student only existed in fee terms once a payment was recorded,
+   so unpaid students were invisible — Outstanding Rs 0, an empty defaulter
+   list and a "Paid: 10, Due: 0" donut for a school where half the students
+   had not paid. generateFeeBills() creates one unpaid bill per active
+   student for a month (billed = monthly fee, paid = 0), so billed-vs-paid
+   is real for everyone. Two paths use it:
+   - Explicit (primary): the "Generate Bills" button on the Fees page, with
+     a month picker. Predictable, auditable, confirmed before it runs.
+   - Automatic (safe fallback): maybeAutoGenerateBills(), called when the
+     Fees page renders — only for the current month, only when the school
+     has already started billing that month (>= 1 fee record exists), and
+     only for Admin/Accountant. A month the school has not started billing
+     is left alone; a Parent never triggers it.
+   Idempotency: billableStudentsFor() pre-checks the local fee records, the
+   backend also 409s on duplicate studentId+month, and a run flag blocks
+   overlapping runs — running generation twice creates nothing twice.
+   A generated bill never rewrites an existing record: students who already
+   have a fee record for the month (paid, partial or unpaid) are skipped.
+   Admission rule (same as v2.1.1 arrearsFor): no bill for a month before
+   the student's joining month, and a month with no record still invents
+   no arrears. Zero-fee and non-Active students get no bill.
+   Stored-dues conversion: if a student carries a stored lump-sum dues
+   balance (s.dues — e.g. from a deleted paid record), the part of it that
+   this month's bill covers is moved onto the itemised bill instead of
+   being counted twice; studentDues() stays exactly the same total. */
+let billGenRunning = false;
+function billableStudentsFor(monthLabel){
+  const target = monthIndexOfLabel(monthLabel);
+  if(!target) return [];
+  const targetKey = target.y*12 + target.mi;
+  return DB.students.filter(s=>{
+    if(s.status !== 'Active') return false;
+    if(studentMonthlyFee(s) <= 0) return false;
+    if(s.joinDate){
+      const j = monthIndexOfLabel(monthLabelOf(s.joinDate));
+      if(j && (j.y*12 + j.mi) > targetKey) return false; // joined after this month
+    }
+    if((DB.fees||[]).some(f=>String(f.studentId)===String(s.id) && f.month===monthLabel)) return false;
+    return true;
+  });
+}
+async function generateFeeBills(monthLabel, opts){
+  opts = opts || {};
+  if(billGenRunning) return { created:0, skipped:0, failed:0, busy:true };
+  const target = monthIndexOfLabel(monthLabel);
+  if(!target){ if(!opts.quiet) toast('Invalid month'); return { created:0, skipped:0, failed:0 }; }
+  billGenRunning = true;
+  let created = 0, failed = 0;
+  try{
+    const todo = billableStudentsFor(monthLabel);
+    const skipped = DB.students.filter(s=>s.status==='Active' && studentMonthlyFee(s)>0
+      && (DB.fees||[]).some(f=>String(f.studentId)===String(s.id) && f.month===monthLabel)).length;
+    for(const s of todo){
+      const billed = studentMonthlyFee(s);
+      const payload = { studentId: s.id, month: monthLabel, amount: billed, paid: 0,
+        date: todayLocalISO(), dueDate: localISODate(target.y, target.mi, 1), method: '' };
+      const row = await apiCreate('fees', payload);
+      if(!row){ failed++; continue; } // apiCreate already toasted; a 409 race lands here as "already billed"
+      DB.fees.push(row);
+      // Convert any stored lump-sum dues into this itemised bill (see header):
+      // the stored balance covered this month's charge, so move it onto the
+      // record instead of counting it twice.
+      const stored = Number(s.dues)||0;
+      if(stored > 0){
+        const newDues = Math.max(0, stored - billed);
+        const ok = await apiUpdate('students', s.id, { dues: newDues });
+        if(ok) s.dues = newDues;
+      }
+      created++;
+    }
+    if(!opts.quiet){
+      if(created) toast(created+' bill'+(created===1?'':'s')+' generated for '+monthLabel+' ✓'+(failed?' ('+failed+' failed — check your connection and try again)':''));
+      else if(failed) toast('⚠️ Bill generation failed — check your connection and try again');
+      else toast('All active students already have a bill for '+monthLabel);
+    }
+    if(created) saveDB();
+    return { created, skipped, failed };
+  } finally { billGenRunning = false; }
+}
+async function onGenerateBills(){
+  const sel = document.getElementById('genBillMonth');
+  const monthLabel = sel ? sel.value : new Date().toLocaleDateString('en-GB',{month:'long',year:'numeric'});
+  const todo = billableStudentsFor(monthLabel);
+  if(!todo.length){ toast('All active students already have a bill for '+monthLabel); return; }
+  const total = todo.reduce((a,s)=>a+studentMonthlyFee(s),0);
+  if(!confirm('Generate '+monthLabel+' bills for '+todo.length+' student'+(todo.length===1?'':'s')+' ('+fmt(total)+' total)?\n\nStudents who already have a '+monthLabel+' fee record are skipped — no existing record is changed.')) return;
+  await generateFeeBills(monthLabel);
+  RENDER.fees();
+}
+async function maybeAutoGenerateBills(){
+  if(!['Admin','Accountant'].includes(DB.user.role)) return;
+  if(billGenRunning) return;
+  const monthLabel = new Date().toLocaleDateString('en-GB',{month:'long',year:'numeric'});
+  if(!(DB.fees||[]).some(f=>f.month===monthLabel)) return; // month not started — leave it to the explicit button
+  if(!billableStudentsFor(monthLabel).length) return;
+  const res = await generateFeeBills(monthLabel, { quiet:true });
+  if(res.created){
+    toast(res.created+' missing bill'+(res.created===1?'':'s')+' generated for '+monthLabel+' — unpaid students now show as due ✓');
+    RENDER.fees();
+  }
+}
 function feeMonthOptions(){
   const names = ['January','February','March','April','May','June','July','August','September','October','November','December'];
   const now = new Date();
@@ -3619,6 +4099,9 @@ function feeMonthOptions(){
 function openCollectFee(){
   const first = DB.students[0];
   const monthOptions = feeMonthOptions();
+  // v2.3: default to the CURRENT month. (Was: the last option = next month,
+  // so December payments were recorded as January 2027 by default.)
+  const currentMonthLabel = new Date().toLocaleDateString('en-GB',{month:'long',year:'numeric'});
   openModal(`
     <div class="modal-head"><h3>Collect Fee</h3><button class="close-x" onclick="closeModal()">✕</button></div>
     <div class="modal-body">
@@ -3626,8 +4109,8 @@ function openCollectFee(){
         <select id="cfStudent" onchange="cfPrefillAmount(this.value)">${DB.students.map(s=>`<option value="${s.id}">${escapeHtml(s.name)} (${escapeHtml(s.roll)})</option>`).join('')}</select>
       </div>
       <div class="grid g2">
-        <div class="field"><label>Fee Month</label><select id="cfMonth">${monthOptions.map((m,i)=>`<option value="${m}" ${i===monthOptions.length-1?'selected':''}>${m}</option>`).join('')}</select></div>
-        <div class="field"><label>Amount (PKR)</label><input type="number" id="cfAmount" placeholder="6000" value="${escapeHtml(first&&first.monthlyFee?first.monthlyFee:'')}"></div>
+        <div class="field"><label>Fee Month</label><select id="cfMonth" onchange="cfPrefillAmount(document.getElementById('cfStudent').value)">${monthOptions.map((m)=>`<option value="${m}" ${m===currentMonthLabel?'selected':''}>${m}</option>`).join('')}</select></div>
+        <div class="field"><label>Amount (PKR)</label><input type="text" inputmode="decimal" id="cfAmount" placeholder="6000" value="${escapeHtml(first&&first.monthlyFee?first.monthlyFee:'')}"></div>
       </div>
       <div class="field"><label>Method</label><select id="cfMethod"><option>Cash</option><option>Bank</option><option>JazzCash</option><option>EasyPaisa</option></select></div>
       <div style="font-size:11.5px;color:var(--slate-soft);">Amount auto-fills from the student's assigned monthly fee. Due date is set to the 1st of the selected month.</div>
@@ -3638,17 +4121,42 @@ function openCollectFee(){
 function cfPrefillAmount(studentId){
   const s = DB.students.find(x=>String(x.id)===String(studentId));
   const amtField = document.getElementById('cfAmount');
-  if(s && amtField) amtField.value = studentMonthlyFee(s);
+  if(!s || !amtField) return;
+  // v2.3: if this student already has a bill for the selected month, prefill
+  // the REMAINING balance on that bill (so a partial payment is easy and an
+  // overpayment is never suggested); otherwise the monthly fee as before.
+  const monthEl = document.getElementById('cfMonth');
+  const rec = monthEl ? (DB.fees||[]).find(f=>String(f.studentId)===String(s.id) && f.month===monthEl.value) : null;
+  amtField.value = rec ? Math.max(0,(Number(rec.amount)||0)-(Number(rec.paid)||0)) : studentMonthlyFee(s);
 }
 async function saveFee(){
   const raw = document.getElementById('cfStudent').value;
   const month = document.getElementById('cfMonth').value;
-  const amt = Number(document.getElementById('cfAmount').value)||0;
-  if(amt<=0){toast('Enter a valid amount');return;}
+  const amt = readNum('cfAmount', 0);
+  if(!Number.isFinite(amt) || amt<=0){toast('Enter a valid amount');return;}
   const stu = DB.students.find(s=>String(s.id)===String(raw));
   if(!stu){toast('Select a student');return;}
-  if(DB.fees.some(f=>String(f.studentId)===String(stu.id) && f.month===month)){
-    toast('⚠️ '+stu.name+' already has a fee record for '+month+'. Delete the old record first if it was entered by mistake.');
+  // v2.3: a fee record for this student+month may now exist as an UNPAID
+  // bill (created by Generate Bills). Collecting against it pays the bill
+  // down instead of being blocked: the record's paid amount grows, its
+  // balance shrinks, and the stored dues balance is left alone (the bill
+  // itself carries the debt — see studentDues). Only a FULLY paid month
+  // still refuses, with the old message. An amount above the remaining
+  // balance is refused so a bill can never be overpaid.
+  const existing = DB.fees.find(f=>String(f.studentId)===String(stu.id) && f.month===month);
+  if(existing){
+    const balance = Math.max(0,(Number(existing.amount)||0)-(Number(existing.paid)||0));
+    if(balance<=0){
+      toast('⚠️ '+stu.name+' already has a fee record for '+month+'. Delete the old record first if it was entered by mistake.');
+      return;
+    }
+    if(amt>balance){ toast('Amount exceeds the remaining balance of '+fmt(balance)+' for '+month+'.'); return; }
+    const newPaid = (Number(existing.paid)||0)+amt;
+    const ok = await apiUpdate('fees', existing.id, {paid:newPaid, date:todayLocalISO(), method:document.getElementById('cfMethod').value});
+    if(!ok) return;
+    existing.paid = newPaid; existing.date = todayLocalISO(); existing.method = document.getElementById('cfMethod').value;
+    closeModal(); RENDER.fees(); saveDB();
+    toast('Payment of '+fmt(amt)+' recorded ✓'+(balance-amt>0?' — '+fmt(balance-amt)+' still due for '+month:' — '+month+' is now fully paid'));
     return;
   }
   const [monthName, year] = month.split(' ');
@@ -3690,7 +4198,7 @@ function sendFeeReminder(id){
   if(!s){ toast('Student not found'); return; }
   const number = toWhatsAppNumber(s.phone);
   if(!number){ toast('⚠️ No valid parent phone number for '+s.name+' — add one in the student record first.'); return; }
-  const message = `Assalam-o-Alaikum ${s.parent},\n\nThis is a gentle reminder from *${DB.settings.schoolName}* that ${s.name}'s (Class ${s.cls}-${s.sec}, Roll ${s.roll}) school fee of *${fmt(s.dues)}* is currently pending. As a reminder, fees are due by the *1st of every month*.\n\nKindly clear the dues at your earliest convenience. For any questions, feel free to contact us at ${DB.settings.contact}.\n\nJazakAllah Khair.`;
+  const message = `Assalam-o-Alaikum ${s.parent},\n\nThis is a gentle reminder from *${DB.settings.schoolName}* that ${s.name}'s (Class ${s.cls}-${s.sec}, Roll ${s.roll}) school fee of *${fmt(studentDues(s))}* is currently pending. As a reminder, fees are due by the *1st of every month*.\n\nKindly clear the dues at your earliest convenience. For any questions, feel free to contact us at ${DB.settings.contact}.\n\nJazakAllah Khair.`;
   window.open('https://wa.me/'+number+'?text='+encodeURIComponent(message), '_blank');
 }
 
@@ -3703,7 +4211,7 @@ function openAddMaterialCharge(){
       </div>
       <div class="field"><label>Item</label><input id="matItem" placeholder="e.g. Books & Uniform Set"></div>
       <div class="grid g2">
-        <div class="field"><label>Amount (PKR)</label><input type="number" id="matAmount" placeholder="4500"></div>
+        <div class="field"><label>Amount (PKR)</label><input type="text" inputmode="decimal" id="matAmount" placeholder="4500"></div>
         <div class="field"><label>Method</label><select id="matMethod"><option>Cash</option><option>Bank</option><option>JazzCash</option><option>EasyPaisa</option></select></div>
       </div>
     </div>
@@ -3713,8 +4221,8 @@ function openAddMaterialCharge(){
 async function saveMaterialCharge(){
   const studentId = document.getElementById('matStudent').value;
   const item = document.getElementById('matItem').value.trim();
-  const amt = Number(document.getElementById('matAmount').value)||0;
-  if(!item || amt<=0){ toast('Enter an item and valid amount'); return; }
+  const amt = readNum('matAmount', 0);
+  if(!item || !Number.isFinite(amt) || amt<=0){ toast('Enter an item and valid amount'); return; }
   const stu = DB.students.find(s=>String(s.id)===String(studentId));
   const payload = { studentId: stu.id, item, amount:amt, date:new Date().toISOString().slice(0,10), method:document.getElementById('matMethod').value };
   const row = await apiCreate('materialCharges', payload);
@@ -3726,7 +4234,7 @@ async function deleteMaterialCharge(id){ if(!confirm('Delete this material charg
 
 let payMonth = new Date().toISOString().slice(0,7);
 RENDER.staff = function(){
-  const todayKey = new Date().toISOString().slice(0,10);
+  const todayKey = todayLocalISO();
   const monthPayruns = (DB.payruns||[]).filter(p=>p.month===payMonth);
   content().innerHTML = `
   <div class="section-title">Staff &amp; Payroll</div>
@@ -3749,9 +4257,14 @@ RENDER.staff = function(){
 
   <div class="toolbar" style="margin-top:26px;"><h2 style="margin:0;font-family:'Fraunces';font-size:18px;color:var(--ink);">Staff Attendance — Today</h2><div class="spacer"></div><button class="btn btn-gold btn-sm" onclick="saveStaffAttendance()">Save Today's Attendance</button></div>
   <div class="section-sub" style="margin-top:2px;">Mark who is present, absent or on leave today. Saved for the whole school — it syncs to every device in cloud mode (this device only in demo mode).</div>
+  <div id="staffAttSummary" style="font-size:12.5px;color:var(--slate);margin-top:8px;">${staffTodaySummaryText()}</div>
   <div class="att-list">
     ${DB.staff.map(s=>{
-      const rec = (DB.staffAttendance||[]).find(r=>r.staffId===String(s.id) && r.date===todayKey);
+      // v2.3 (P1-6): compare ids as strings — rows are stored with a string
+      // staffId, but s.id may be a number; a strict number-vs-string
+      // comparison never matched, so saved marks vanished on re-render and
+      // every re-save added a duplicate row.
+      const rec = (DB.staffAttendance||[]).find(r=>String(r.staffId)===String(s.id) && r.date===todayKey);
       const v = rec ? rec.status : 'P';
       return `<div class="att-row"><span class="avatar-sm">${initials(s.name)}</span><div class="nm">${escapeHtml(s.name)} <span style="color:var(--slate-soft);font-weight:500;font-size:11.5px;">(${escapeHtml(s.role)})</span></div>
       <div class="att-opts">
@@ -3774,8 +4287,8 @@ RENDER.staff = function(){
         return `<tr>
           <td>${escapeHtml(s.name)}</td>
           <td class="tabular">${fmt(s.salary)}</td>
-          <td><input type="number" id="payAllow_${s.id}" value="${escapeHtml(pr?pr.allowances:0)}" style="width:90px;border:1px solid var(--line);border-radius:6px;padding:6px 8px;" ${pr?'disabled':''} onchange="updatePayNet('${s.id}')"></td>
-          <td><input type="number" id="payDed_${s.id}" value="${escapeHtml(pr?pr.deductions:0)}" style="width:90px;border:1px solid var(--line);border-radius:6px;padding:6px 8px;" ${pr?'disabled':''} onchange="updatePayNet('${s.id}')"></td>
+          <td><input type="text" inputmode="decimal" id="payAllow_${s.id}" value="${escapeHtml(pr?pr.allowances:0)}" style="width:90px;border:1px solid var(--line);border-radius:6px;padding:6px 8px;" ${pr?'disabled':''} onchange="updatePayNet('${s.id}')"></td>
+          <td><input type="text" inputmode="decimal" id="payDed_${s.id}" value="${escapeHtml(pr?pr.deductions:0)}" style="width:90px;border:1px solid var(--line);border-radius:6px;padding:6px 8px;" ${pr?'disabled':''} onchange="updatePayNet('${s.id}')"></td>
           <td class="tabular" id="payNet_${s.id}" style="font-weight:700;">${fmt(pr?pr.net:(Number(s.salary)||0))}</td>
           <td>${pr?`<span class="badge success">Paid ${friendlyDate(pr.paidDate)}</span>`:'<span class="badge warn">Unpaid</span>'}</td>
           <td>${pr?`<button class="btn btn-ghost btn-sm" onclick="generatePayslip('${s.id}','${payMonth}')">Payslip</button>`:`<button class="btn btn-gold btn-sm" onclick="markSalaryPaid('${s.id}')">Mark Paid</button>`}</td>
@@ -3797,8 +4310,8 @@ RENDER.staff = function(){
 };
 function updatePayNet(id){
   const s = DB.staff.find(x=>String(x.id)===String(id));
-  const allow = Number(document.getElementById('payAllow_'+id).value)||0;
-  const ded = Number(document.getElementById('payDed_'+id).value)||0;
+  const allow = numOr(readNum('payAllow_'+id, 0), 0);
+  const ded = numOr(readNum('payDed_'+id, 0), 0);
   const net = Math.max(0, (Number(s.salary)||0) + allow - ded);
   const el = document.getElementById('payNet_'+id);
   if(el) el.textContent = fmt(net);
@@ -3806,8 +4319,9 @@ function updatePayNet(id){
 async function markSalaryPaid(id){
   const s = DB.staff.find(x=>String(x.id)===String(id));
   if(!s) return;
-  const allow = Number(document.getElementById('payAllow_'+id).value)||0;
-  const ded = Number(document.getElementById('payDed_'+id).value)||0;
+  const allow = readNum('payAllow_'+id, 0);
+  const ded = readNum('payDed_'+id, 0);
+  if(!Number.isFinite(allow) || !Number.isFinite(ded)){ toast('Enter valid numbers for allowances and deductions (e.g. 2000)'); return; }
   const net = Math.max(0, (Number(s.salary)||0) + allow - ded);
   const payload = { staffId: s.id, month: payMonth, basic: Number(s.salary)||0, allowances: allow, deductions: ded, net, paidDate: new Date().toISOString().slice(0,10), status:'Paid' };
   const row = await apiCreate('payruns', payload);
@@ -3818,22 +4332,41 @@ async function markSalaryPaid(id){
   toast('Salary marked paid for '+s.name+' ('+payMonth+') ✓');
 }
 let staffAttState = {};
+// One-line state of today's staff marking (v2.3, P1-6): the section used to
+// show the P/A/L buttons with no counts at all, so it looked like nothing
+// was recorded. Saved rows live in DB.staffAttendance (synced in cloud
+// mode via the settings record, same as the fee structure).
+function staffTodaySummaryText(){
+  const todayKey = todayLocalISO();
+  const today = (DB.staffAttendance||[]).filter(r=>r.date===todayKey);
+  if(!today.length) return 'No staff attendance marked yet today.';
+  const p = today.filter(r=>r.status==='P').length, a = today.filter(r=>r.status==='A').length, l = today.filter(r=>r.status==='L').length;
+  return 'Today: '+p+' present · '+a+' absent · '+l+' leave — '+today.length+' of '+DB.staff.length+' staff marked.';
+}
 function setStaffAtt(id, val, btn){
   staffAttState[id] = val;
   const row = btn.closest('.att-row');
   row.querySelectorAll('.att-opt').forEach(b=>b.classList.toggle('on', b.textContent.trim()===val));
 }
 function saveStaffAttendance(){
-  const todayKey = new Date().toISOString().slice(0,10);
+  const todayKey = todayLocalISO();
   DB.staffAttendance = DB.staffAttendance||[];
   DB.staff.forEach(s=>{
-    const v = staffAttState[s.id] || ((DB.staffAttendance.find(r=>r.staffId===String(s.id) && r.date===todayKey)||{}).status) || 'P';
-    const existing = DB.staffAttendance.find(r=>r.staffId===String(s.id) && r.date===todayKey);
+    // v2.3 (P1-6): staffId is stored as a string and compared as a string —
+    // the old code stored the raw (numeric) id but compared against
+    // String(s.id), so an existing row was never found and every save
+    // appended a duplicate instead of updating.
+    const v = staffAttState[s.id] || ((DB.staffAttendance.find(r=>String(r.staffId)===String(s.id) && r.date===todayKey)||{}).status) || 'P';
+    const existing = DB.staffAttendance.find(r=>String(r.staffId)===String(s.id) && r.date===todayKey);
     if(existing) existing.status = v;
-    else DB.staffAttendance.push({ staffId: s.id, date: todayKey, status: v });
+    else DB.staffAttendance.push({ staffId: String(s.id), date: todayKey, status: v });
   });
   staffAttState = {};
   saveDB();
+  // Refresh the summary line in place (no full re-render — the pay-run
+  // inputs above it may hold unsaved numbers).
+  const sumEl = document.getElementById('staffAttSummary');
+  if(sumEl) sumEl.textContent = staffTodaySummaryText();
   saveCloudSettings().then(ok=>{ if(ok) toast('Staff attendance saved for today ✓'); });
 }
 function generatePayslip(id, month){
@@ -3875,7 +4408,7 @@ function openAddStaff(prefill, editId){
       <div class="grid g2">
         <div class="field"><label>Role</label><select id="sfRole">${['Teacher','Accountant','Admin Staff','Support Staff'].map(r=>`<option ${prefill&&prefill.role===r?'selected':''}>${r}</option>`).join('')}</select></div>
         <div class="field"><label>Subject (if teacher)</label><input id="sfSubj" placeholder="e.g. Chemistry" value="${prefill?escapeHtml(prefill.subject||''):''}"></div>
-        <div class="field"><label>Monthly Salary (PKR)</label><input type="number" id="sfSalary" placeholder="40000" value="${escapeHtml(prefill?prefill.salary:'')}"></div>
+        <div class="field"><label>Monthly Salary (PKR)</label><input type="text" inputmode="decimal" id="sfSalary" placeholder="40000" value="${escapeHtml(prefill?prefill.salary:'')}"></div>
         <div class="field"><label>Joining Date</label><input type="date" id="sfJoinDate" value="${escapeHtml(prefill&&prefill.joinDate?prefill.joinDate:new Date().toISOString().slice(0,10))}"></div>
       </div>
       ${editingStaffId ? `<div class="field"><label>Status</label><select id="sfStatus">${['Active','On Leave','Left'].map(st=>`<option ${prefill&&prefill.status===st?'selected':''}>${st}</option>`).join('')}</select></div>` : ''}
@@ -3909,7 +4442,11 @@ function handleStaffPhoto(evt){
 async function saveStaff(){
   const name = document.getElementById('sfName').value.trim();
   if(!name){toast('Enter a name');return;}
-  const payload = {name,role:document.getElementById('sfRole').value,subject:document.getElementById('sfSubj').value||'—',phone:document.getElementById('sfPhone').value||'-',salary:Number(document.getElementById('sfSalary').value)||0,photo:sfPhotoData,joinDate:document.getElementById('sfJoinDate').value||new Date().toISOString().slice(0,10)};
+  // v2.3: readNum() parses "40,000" to 40000; a field with text that does not
+  // parse (NaN) stops the save instead of silently storing salary 0.
+  const salary = readNum('sfSalary', 0);
+  if(Number.isNaN(salary)){ toast('Enter a valid number for Monthly Salary (e.g. 40000)'); return; }
+  const payload = {name,role:document.getElementById('sfRole').value,subject:document.getElementById('sfSubj').value||'—',phone:document.getElementById('sfPhone').value||'-',salary,photo:sfPhotoData,joinDate:document.getElementById('sfJoinDate').value||new Date().toISOString().slice(0,10)};
   if(editingStaffId){
     payload.status = document.getElementById('sfStatus').value;
     const ok = await apiUpdate('staff', editingStaffId, payload);
@@ -4027,7 +4564,7 @@ function openAddBook(){
     <div class="modal-head"><h3>Add Book</h3><button class="close-x" onclick="closeModal()">✕</button></div>
     <div class="modal-body">
       <div class="field"><label>Title</label><input id="bkTitle"></div>
-      <div class="grid g2"><div class="field"><label>Author</label><input id="bkAuthor"></div><div class="field"><label>Copies</label><input type="number" id="bkCopies" value="5"></div></div>
+      <div class="grid g2"><div class="field"><label>Author</label><input id="bkAuthor"></div><div class="field"><label>Copies</label><input type="text" inputmode="decimal" id="bkCopies" value="5"></div></div>
     </div>
     <div class="modal-foot"><button class="btn btn-ghost" onclick="closeModal()">Cancel</button><button class="btn btn-primary" style="width:auto;" onclick="saveBook()">Save</button></div>
   `);
@@ -4035,7 +4572,9 @@ function openAddBook(){
 async function saveBook(){
   const title = document.getElementById('bkTitle').value.trim();
   if(!title){toast('Enter a title');return;}
-  const row = await apiCreate('library', {title,author:document.getElementById('bkAuthor').value||'Unknown',copies:Number(document.getElementById('bkCopies').value)||1,issued:0});
+  const copies = readNum('bkCopies', 1);
+  if(!Number.isFinite(copies) || copies < 1){ toast('Enter a valid number for Copies (e.g. 5)'); return; }
+  const row = await apiCreate('library', {title,author:document.getElementById('bkAuthor').value||'Unknown',copies,issued:0});
   if(!row) return;
   DB.library.push(row);
   closeModal(); RENDER.library(); if(!cloudMode) saveDB(); toast('Book added to catalogue ✓');
@@ -4080,7 +4619,7 @@ function openAddRoute(){
         <div class="field"><label>Vehicle</label><input id="trVehicle" placeholder="e.g. Van — LES-4432"></div>
         <div class="field"><label>Driver Name</label><input id="trDriver" placeholder="e.g. Ghulam Rasool"></div>
       </div>
-      <div class="field"><label>Total Capacity</label><input type="number" id="trCapacity" placeholder="24"></div>
+      <div class="field"><label>Total Capacity</label><input type="text" inputmode="decimal" id="trCapacity" placeholder="24"></div>
       <div style="font-size:12px;color:var(--slate-soft);line-height:1.6;">Occupancy is counted automatically from the students assigned to this route on their profiles.</div>
     </div>
     <div class="modal-foot"><button class="btn btn-ghost" onclick="closeModal()">Cancel</button><button class="btn btn-primary" style="width:auto;" onclick="saveRoute()">Save Route</button></div>
@@ -4090,10 +4629,14 @@ async function saveRoute(){
   const route = document.getElementById('trRoute').value.trim();
   const vehicle = document.getElementById('trVehicle').value.trim();
   if(!route || !vehicle){ toast('Enter route name and vehicle'); return; }
+  // v2.3: readNum() parses "24" (and "24 seats") to 24; text that does not
+  // parse stops the save instead of silently storing capacity 0.
+  const capacity = readNum('trCapacity', 0);
+  if(Number.isNaN(capacity)){ toast('Enter a valid number for Total Capacity (e.g. 24)'); return; }
   const payload = {
     route, vehicle,
     driver: document.getElementById('trDriver').value||'-',
-    capacity: Number(document.getElementById('trCapacity').value)||0
+    capacity
   };
   const row = await apiCreate('transport', payload);
   if(!row) return;
@@ -4293,6 +4836,9 @@ function renderIdCardPreview(id){
   const set = DB.settings;
   const holder = document.getElementById('idCardHolder');
   if(!s || !holder) return;
+  // v2.3 (P1-2): the same QR the student profile shows, embedded as an
+  // image so the preview matches the printed card.
+  const qr = studentQrDataUrl(s);
   holder.innerHTML = `
     <div id="idCardPrintable" style="width:320px;border-radius:14px;overflow:hidden;box-shadow:var(--shadow);border:1px solid var(--line);font-family:'Manrope';">
       <div style="background:linear-gradient(135deg,var(--ink),var(--ink-2));color:#F3EFE2;padding:14px 16px;display:flex;align-items:center;gap:10px;">
@@ -4307,7 +4853,8 @@ function renderIdCardPreview(id){
             <div style="font-size:11px;color:var(--slate-soft);margin-top:2px;">Class ${escapeHtml(s.cls)}-${escapeHtml(s.sec)}</div>
             <div style="margin-top:8px;font-size:10.5px;line-height:1.7;">
               <div><span style="color:var(--slate-soft);">Roll No.</span> <b class="tabular">${escapeHtml(s.roll)}</b></div>
-              <div><span style="color:var(--slate-soft);">D.O.B / Age</span> <b>${s.age?s.age+' yrs':'—'}</b></div>
+              <div><span style="color:var(--slate-soft);">Date of Birth</span> <b>${s.dob?escapeHtml(friendlyDate(s.dob)):'—'}</b></div>
+              <div><span style="color:var(--slate-soft);">Age</span> <b>${studentAge(s)===null?'—':studentAge(s)+' yrs'}</b></div>
             </div>
           </div>
         </div>
@@ -4319,6 +4866,7 @@ function renderIdCardPreview(id){
         <div style="border-top:1px dashed var(--line);margin-top:8px;padding-top:8px;text-align:center;font-size:9.5px;color:var(--slate-soft);">
           If found, please contact <b style="color:var(--ink);">${escapeHtml(set.contact)}</b>
         </div>
+        ${qr ? `<div style="display:flex;align-items:center;gap:10px;border-top:1px dashed var(--line);margin-top:8px;padding-top:8px;"><img src="${qr}" style="width:64px;height:64px;flex-shrink:0;" alt="Student QR code"><div style="font-size:10.5px;color:var(--slate-soft);line-height:1.5;text-align:left;">Scan to verify this card<br><span>Student ID ${escapeHtml(s.id)} · Roll ${escapeHtml(s.roll)}</span></div></div>` : ''}
       </div>
     </div>
   `;
@@ -4329,6 +4877,8 @@ function idCardPrintHTML(s){
   const set = DB.settings;
   const ink = set.primary || '#13233F';
   const gold = set.gold || '#C0973B';
+  // v2.3 (P1-2): the same QR the student profile shows.
+  const qr = studentQrDataUrl(s);
   const photo = safeImgSrc(s.photo) ? `<img src="${safeImgSrc(s.photo)}" style="width:100%;height:100%;object-fit:cover;">` : `<span style="font-family:Georgia,serif;font-size:24px;font-weight:700;color:${ink};">${escapeHtml(initials(s.name))}</span>`;
   const seal = safeImgSrc(set.logoImage) ? `<img src="${safeImgSrc(set.logoImage)}" style="width:100%;height:100%;object-fit:cover;border-radius:50%;">` : `<span style="font-family:Georgia,serif;font-weight:700;color:${ink};font-size:14px;">${escapeHtml(set.logoLetter)}</span>`;
   return `
@@ -4345,7 +4895,8 @@ function idCardPrintHTML(s){
           <div style="font-size:11px;color:#6B6456;margin-top:2px;">Class ${escapeHtml(s.cls)}-${escapeHtml(s.sec)}</div>
           <div style="margin-top:8px;font-size:10.5px;line-height:1.7;">
             <div><span style="color:#6B6456;">Roll No.</span> <b>${escapeHtml(s.roll)}</b></div>
-            <div><span style="color:#6B6456;">Age</span> <b>${s.age?s.age+' yrs':'—'}</b></div>
+            <div><span style="color:#6B6456;">Date of Birth</span> <b>${s.dob?escapeHtml(friendlyDate(s.dob)):'—'}</b></div>
+            <div><span style="color:#6B6456;">Age</span> <b>${studentAge(s)===null?'—':studentAge(s)+' yrs'}</b></div>
           </div>
         </div>
       </div>
@@ -4357,6 +4908,7 @@ function idCardPrintHTML(s){
       <div style="border-top:1px dashed #E4DCC8;margin-top:8px;padding-top:8px;text-align:center;font-size:9.5px;color:#6B6456;">
         If found, please contact <b style="color:${ink};">${escapeHtml(set.contact||'')}</b>
       </div>
+      ${qr ? `<div style="display:flex;align-items:center;gap:10px;border-top:1px dashed #E4DCC8;margin-top:8px;padding-top:8px;"><img src="${qr}" style="width:64px;height:64px;flex-shrink:0;" alt="Student QR code"><div style="font-size:10.5px;color:#6B6456;line-height:1.5;text-align:left;">Scan to verify this card<br><span style="color:#999;">Student ID ${escapeHtml(s.id)} · Roll ${escapeHtml(s.roll)}</span></div></div>` : ''}
     </div>
   </div>`;
 }
@@ -4677,11 +5229,14 @@ RENDER.reports = function(){
   }
   const attSummary = DB.classes.map(c=>{
     const recs = (DB.attendance||[]).filter(a=>a.cls===c && a.date.startsWith(now.toISOString().slice(0,7)));
+    // v2.3 (P1-1): one student counts once per day, even with duplicate
+    // rows; days are distinct marked dates, not row counts.
+    const map = dedupeAttendanceStatuses(recs);
     let p=0, t=0;
-    recs.forEach(a=>Object.values(a.records||{}).forEach(v=>{ t++; if(v==='P') p++; }));
-    return { cls:c, pct: t?Math.round(p/t*100):null, days: recs.length };
+    Object.values(map).forEach(v=>{ t++; if(v==='P') p++; });
+    return { cls:c, pct: t?Math.round(p/t*100):null, days: [...new Set(recs.map(a=>a.date))].length };
   });
-  const defaulters = DB.students.filter(s=>s.dues>0).sort((a,b)=>b.dues-a.dues);
+  const defaulters = defaultersList(DB.students);
   content().innerHTML = `
   <div class="section-title">Reports &amp; Analytics</div>
   <div class="section-sub">Institution-wide performance at a glance.</div>
@@ -4694,8 +5249,8 @@ RENDER.reports = function(){
     <div class="card">
       <div class="card-head"><h2>Fee Status</h2></div>
       <div style="display:flex;justify-content:center;">${donutChart([
-        {label:'Paid',value:DB.students.filter(s=>s.dues===0).length,color:'var(--success)'},
-        {label:'Due',value:DB.students.filter(s=>s.dues>0).length,color:'var(--danger)'}
+        {label:'Paid',value:DB.students.filter(s=>studentDues(s)===0).length,color:'var(--success)'},
+        {label:'Due',value:DB.students.filter(s=>studentDues(s)>0).length,color:'var(--danger)'}
       ],140)}</div>
       <div class="chart-legend" style="justify-content:center;"><span><i style="background:var(--success)"></i>Paid</span><span><i style="background:var(--danger)"></i>Due</span></div>
     </div>
@@ -4717,11 +5272,11 @@ RENDER.reports = function(){
     </tbody>
   </table></div>
 
-  <div class="toolbar" style="margin-top:26px;"><h2 style="margin:0;font-family:'Fraunces';font-size:18px;color:var(--ink);">Defaulter List</h2><div class="spacer"></div><button class="btn btn-ghost btn-sm" onclick="exportCSV(DB.students.filter(s=>s.dues>0).map(s=>({name:s.name,roll:s.roll,cls:s.cls+'-'+s.sec,parent:s.parent,phone:s.phone,dues:s.dues})),'defaulters')">${icon('download')} CSV</button></div>
+  <div class="toolbar" style="margin-top:26px;"><h2 style="margin:0;font-family:'Fraunces';font-size:18px;color:var(--ink);">Defaulter List</h2><div class="spacer"></div><button class="btn btn-ghost btn-sm" onclick="exportCSV(defaultersList(DB.students).map(s=>({name:s.name,roll:s.roll,cls:s.cls+'-'+s.sec,parent:s.parent,phone:s.phone,dues:studentDues(s)})),'defaulters')">${icon('download')} CSV</button></div>
   <div class="table-wrap"><table>
     <thead><tr><th>Student</th><th>Class</th><th>Parent</th><th>Phone</th><th>Dues</th></tr></thead>
     <tbody>
-      ${defaulters.map(s=>`<tr><td>${escapeHtml(s.name)}</td><td>${escapeHtml(s.cls)}-${escapeHtml(s.sec)}</td><td>${escapeHtml(s.parent)}</td><td class="tabular">${escapeHtml(s.phone)}</td><td class="tabular" style="color:var(--danger);font-weight:700;">${fmt(s.dues)}</td></tr>`).join('') || '<tr><td colspan="5" style="text-align:center;padding:20px;color:var(--slate-soft);">No defaulters ✓</td></tr>'}
+      ${defaulters.map(s=>`<tr><td>${escapeHtml(s.name)}</td><td>${escapeHtml(s.cls)}-${escapeHtml(s.sec)}</td><td>${escapeHtml(s.parent)}</td><td class="tabular">${escapeHtml(s.phone)}</td><td class="tabular" style="color:var(--danger);font-weight:700;">${fmt(studentDues(s))}</td></tr>`).join('') || '<tr><td colspan="5" style="text-align:center;padding:20px;color:var(--slate-soft);">No defaulters ✓</td></tr>'}
     </tbody>
   </table></div>
 
@@ -4759,7 +5314,7 @@ function monthReportRows(){
 function printReports(){
   const now = new Date();
   const rows = monthReportRows();
-  const defaulters = DB.students.filter(s=>s.dues>0).sort((a,b)=>b.dues-a.dues);
+  const defaulters = defaultersList(DB.students);
   const html = `<div style="padding:34px;font-family:Arial,sans-serif;color:#222;background:#fff;">${feeDocHeadHTML('Monthly Report')}
     <div style="font-size:15px;font-weight:700;margin-bottom:14px;">${escapeHtml(DB.settings.schoolName)} — ${now.toLocaleDateString('en-GB',{month:'long',year:'numeric'})}</div>
     <div style="font-size:14px;font-weight:700;margin-bottom:8px;">Fee Collection &amp; Expenses (last 6 months)</div>
@@ -4769,7 +5324,7 @@ function printReports(){
     <div style="font-size:14px;font-weight:700;margin-bottom:8px;">Defaulters (${defaulters.length})</div>
     <table style="width:100%;border-collapse:collapse;font-size:12.5px;">
       <thead><tr style="background:#f4f1e8;"><th style="border:1px solid #ddd;padding:7px 9px;text-align:left;">Student</th><th style="border:1px solid #ddd;padding:7px 9px;">Class</th><th style="border:1px solid #ddd;padding:7px 9px;">Dues</th></tr></thead>
-      <tbody>${defaulters.map(s=>`<tr><td style="border:1px solid #ddd;padding:6px 9px;">${escapeHtml(s.name)}</td><td style="border:1px solid #ddd;padding:6px 9px;text-align:center;">${escapeHtml(s.cls)}-${escapeHtml(s.sec)}</td><td style="border:1px solid #ddd;padding:6px 9px;text-align:right;">${fmt(s.dues)}</td></tr>`).join('') || '<tr><td colspan="3" style="border:1px solid #ddd;padding:10px;text-align:center;color:#888;">No defaulters</td></tr>'}</tbody></table>
+      <tbody>${defaulters.map(s=>`<tr><td style="border:1px solid #ddd;padding:6px 9px;">${escapeHtml(s.name)}</td><td style="border:1px solid #ddd;padding:6px 9px;text-align:center;">${escapeHtml(s.cls)}-${escapeHtml(s.sec)}</td><td style="border:1px solid #ddd;padding:6px 9px;text-align:right;">${fmt(studentDues(s))}</td></tr>`).join('') || '<tr><td colspan="3" style="border:1px solid #ddd;padding:10px;text-align:center;color:#888;">No defaulters</td></tr>'}</tbody></table>
     <div style="text-align:center;margin-top:26px;font-size:10.5px;color:#aaa;">${escapeHtml(DB.settings.schoolName)} · ${escapeHtml(DB.settings.contact||'')}</div></div>`;
   genericPrint(html, 'Monthly Report — '+DB.settings.schoolName);
 }
@@ -4956,8 +5511,9 @@ RENDER.settings = function(){
       <div style="display:flex;gap:10px;flex-wrap:wrap;">
         <button class="btn btn-ghost btn-sm" onclick="exportBackup()">${icon('download')} Download Full Backup (JSON)</button>
         <label class="btn btn-ghost btn-sm" style="cursor:pointer;">${icon('upload')} Restore from Backup<input type="file" accept=".json" onchange="importBackup(event)" style="display:none;"></label>
-        <button class="btn btn-danger btn-sm" onclick="if(confirm('This will erase all saved demo data and restore the original sample data. Continue?')) resetDemoData();">Reset Demo Data</button>
-        <button class="btn btn-danger btn-sm" onclick="if(confirm('Start completely empty? ALL students, fees, attendance and records will be deleted. This cannot be undone.')) startEmptySchool();">Start Empty — Clear Everything</button>
+        ${cloudMode ? `<span style="font-size:12.5px;color:var(--slate-soft);line-height:1.7;flex-basis:100%;">You are connected to a cloud school — Reset Demo Data and Start Empty are demo-only tools and are hidden here, so a cloud school can never be wiped from this screen. To remove a cloud school, delete its records in the database.</span>` : `
+        <button class="btn btn-danger btn-sm" onclick="openWipeConfirm('reset')">Reset Demo Data</button>
+        <button class="btn btn-danger btn-sm" onclick="openWipeConfirm('startEmpty')">Start Empty — Clear Everything</button>`}
       </div>
       <div style="margin-top:18px;padding-top:14px;border-top:1px solid var(--line);font-size:12px;color:var(--slate-soft);line-height:1.7;">
         <b style="color:var(--ink);">Privacy &amp; data note.</b> This system stores children's personal data (names, photos, phone numbers, addresses). The school is responsible for keeping parent consent on file, for who can log in, and for not sharing student data outside the school. In Demo Mode data lives only in this browser; in Cloud Mode it lives in the school's own database and is visible only to accounts the school creates. Student photos and addresses are never sent to any third party by this app — WhatsApp messages are only opened at your tap, with the message text you can see. The full Terms of Service / Privacy Policy is in the Terms &amp; Privacy card below.
@@ -5561,20 +6117,31 @@ if(localFallback){
   if(!authToken || !API_BASE) return; // no saved cloud session — show the login screen as normal
   try{
     const data = await apiFetch('/auth/me');
+    // v2.3 (P1-4): the token's user and school must agree — never render a
+    // school the token does not belong to. A bad/incomplete session is
+    // treated as an auth failure (saved session dropped, login screen).
+    if(!data || !data.user || !data.school || !data.school.id) throw Object.assign(new Error('Saved session is incomplete — please log in again.'), {status:401});
+    if(String(data.school.id) !== String(data.user.schoolId)) throw Object.assign(new Error('Saved session belongs to a different school — please log in again.'), {status:401});
     cloudMode = true;
     DB.user = { name: data.user.name, role: data.user.role, schoolId: data.user.schoolId, linkedStudentId: data.user.linkedStudentId || null, assignedClass: data.user.assignedClass || null };
     const mapped = schoolToSettings(data.school);
     if(mapped) DB.settings = mapped;
     await enterApp(true);
   }catch(e){
-    // Saved token expired, was revoked, or the backend is unreachable right now —
-    // clear it so the person can log in again instead of seeing a broken app.
+    // v2.3 (P1-4): only drop the saved session when the backend says the
+    // login itself is bad (401/403). A network/server failure keeps the
+    // token, so the next reload can resume the session.
     authToken = ''; API_BASE = ''; cloudMode = false;
-    if(localFallback){ localStorage.removeItem('erp_token'); localStorage.removeItem('erp_api_base'); }
+    if(shouldDropSavedSession(e) && localFallback){ localStorage.removeItem('erp_token'); localStorage.removeItem('erp_api_base'); }
     const st = document.getElementById('cloudStatus');
-    if(st && /load|fetch|network|Failed/i.test(e.message||'')){
-      st.textContent = '⚠️ Saved session could not load your school data ('+e.message+'). Please log in again.';
-      st.style.color = 'var(--danger)';
+    if(st){
+      if(shouldDropSavedSession(e)){
+        st.textContent = '⚠️ Your saved session expired — please log in again.';
+        st.style.color = 'var(--danger)';
+      } else if(/load|fetch|network|Failed/i.test(e.message||'')){
+        st.textContent = '⚠️ Saved session could not load your school data ('+e.message+'). Your login is saved — reload to try again, or log in below.';
+        st.style.color = 'var(--danger)';
+      }
     }
   }
 })();

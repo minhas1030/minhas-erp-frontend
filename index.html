@@ -138,8 +138,15 @@ a{color:inherit;}
   display:inline-flex;align-items:center;justify-content:center;gap:8px;
   border:none;border-radius:8px;padding:12px 18px;font-weight:700;font-size:14px;
   cursor:pointer;transition:.15s transform, .15s box-shadow, .15s opacity;
+  white-space:nowrap; /* v2.5: a label ("Add Route", "Generate Bills", "Collect Fee") must never split across two lines — the whole button moves to the next toolbar line instead */
 }
+/* v2.5: icon() emits a bare viewBox-only <svg>, which has no intrinsic size.
+   Without this rule it renders at the browser's 300x150 default inside a
+   .btn (e.g. the oversized icon on Complaints "Reply / Update Status").
+   15px matches .icon-btn svg; nav/topbar svgs keep their own rules. */
+.btn svg{width:15px;height:15px;flex-shrink:0;}
 .btn:active{transform:scale(.98);}
+.btn:disabled{opacity:.45;cursor:not-allowed;}
 .btn-primary{background:linear-gradient(180deg, var(--ink-2), var(--ink));color:#fff;width:100%;}
 .btn-primary:hover{box-shadow:0 6px 18px -6px rgba(19,35,63,.5);}
 .btn-gold{background:linear-gradient(180deg, var(--gold-2), var(--gold));color:#20180a;}
@@ -814,6 +821,12 @@ async function saveCloudSettings(){
   if(!cloudMode) return true;
   const payload = {};
   SYNCED_SETTINGS_KEYS.forEach(k=>{ payload[k] = DB[k]; });
+  // v2.5: the absent-alert template lives on DB.settings (not a synced
+  // top-level key) — it rides in the same generic settings record, which
+  // the backend stores/merges as plain JSON with no field whitelist, so no
+  // server change is needed. (The /school record cannot carry it: its PUT
+  // whitelists 8 columns.)
+  payload.absentAlertTemplate = DB.settings.absentAlertTemplate || '';
   try{
     if(cloudSettingsId){
       await apiFetch('/settings/'+cloudSettingsId, { method:'PUT', body: payload });
@@ -1095,6 +1108,7 @@ function settingsToSchoolPayload(){
 
 async function loadFromAPI(){
   cloudSettingsId = null; // re-discovered from GET /settings below; never reuse another school's id
+  let cloudAbsentTemplate; // v2.5: absent-alert template from the settings record — re-applied after the school record rebuilds DB.settings below
   // Parents never fetch payruns (backend returns 403) or settings (they do
   // not need the fee structure) — skipping them here keeps a 403 from ever
   // looking like a failed load for a parent login.
@@ -1140,6 +1154,7 @@ async function loadFromAPI(){
         const rec = rows[0];
         if(rec.id) cloudSettingsId = rec.id;
         SYNCED_SETTINGS_KEYS.forEach(k=>{ if(rec[k] !== undefined) DB[k] = rec[k]; });
+        if(typeof rec.absentAlertTemplate === 'string') cloudAbsentTemplate = rec.absentAlertTemplate;
       }
     }catch(e){ failed.push('settings'); }
   }
@@ -1155,7 +1170,10 @@ async function loadFromAPI(){
     if(!school || !school.id) throw new Error('School record not found for this login — please log in again.');
     if(DB.user.schoolId && String(school.id) !== String(DB.user.schoolId)) throw Object.assign(new Error('This login belongs to a different school — please log in again.'), {status:401});
     const mapped = schoolToSettings(school);
-    if(mapped) DB.settings = mapped;
+    // v2.5: schoolToSettings rebuilds DB.settings from the /school record,
+    // which has no template column — re-apply the template read from the
+    // settings record above (undefined = never set: keep the default).
+    if(mapped){ DB.settings = mapped; if(cloudAbsentTemplate !== undefined) DB.settings.absentAlertTemplate = cloudAbsentTemplate; }
   }catch(e){ failed.push('school'); schoolLoadError = e; }
 
   restoreLocalOnlyKeys();
@@ -1432,6 +1450,7 @@ function buildNav(){
   }).join('');
 }
 function navigate(id){
+  clearToast(); // v2.5: never carry a toast from the previous module
   const navEntry = NAV.flatMap(g=>g.items).find(i=>i.id===id);
   if(navEntry && navEntry.roles && !navEntry.roles.includes(DB.user.role)){
     toast('This section is not available for the '+DB.user.role+' role in this demo.');
@@ -1638,9 +1657,12 @@ function studentDues(s){
   return Math.max(0, stored + billed);
 }
 // Defaulters, most-in-debt first — one shared list for the Fees page,
-// Reports and the printable report (v2.3).
+// Reports and the printable report (v2.3). Students who have Left are
+// excluded (v2.5): their dues are no longer collectable, so they must not
+// appear on any defaulter surface. Alumni and Struck-off students ARE
+// still listed if they owe — only Left is excluded.
 function defaultersList(students){
-  return (students||[]).filter(s=>studentDues(s)>0).sort((a,b)=>studentDues(b)-studentDues(a));
+  return (students||[]).filter(s=>s.status!=='Left' && studentDues(s)>0).sort((a,b)=>studentDues(b)-studentDues(a));
 }
 function toast(msg){
   const t=document.getElementById('toast');
@@ -1648,6 +1670,13 @@ function toast(msg){
   t.classList.add('show');
   clearTimeout(window._tt);
   window._tt = setTimeout(()=>t.classList.remove('show'),2600);
+}
+// v2.5: a toast must never linger into the next module — navigate() clears
+// it immediately instead of letting the 2600ms timer run out mid-module.
+function clearToast(){
+  const t=document.getElementById('toast');
+  if(t) t.classList.remove('show');
+  clearTimeout(window._tt);
 }
 function openModal(html){
   document.getElementById('modalBox').innerHTML = html;
@@ -1978,7 +2007,7 @@ function renderParentDashboard(){
   <div class="grid g4" style="margin-bottom:16px;">
     <div class="card accent"><h3>My Child</h3><div class="stat-num" style="font-size:19px;">${escapeHtml(child.name)}</div><div class="stat-sub">Class ${escapeHtml(child.cls)}-${escapeHtml(child.sec)} · Roll ${escapeHtml(child.roll||'—')}</div></div>
     <div class="card accent"><h3>Outstanding Dues</h3><div class="stat-num tabular" style="color:${studentDues(child)>0?'var(--danger)':'var(--success)'}">${fmt(studentDues(child))}</div><div class="stat-sub">${studentDues(child)>0?'Please clear at the school office':'All clear ✓'}</div></div>
-    <div class="card accent"><h3>Fee Paid (${thisMonthName})</h3><div class="stat-num tabular">${fmt(paidThisMonth)}</div><div class="stat-sub">${fmt(paidAllTime)} paid all time</div></div>
+    <div class="card accent"><h3>Fee Paid (${thisMonthName})</h3><div class="stat-num tabular">${fmt(paidThisMonth)}</div><div class="stat-sub">All time: ${fmt(paidAllTime)} paid</div></div>
     <div class="card accent"><h3>Attendance (${thisMonthName})</h3><div class="stat-num tabular">${attPct===null?'—':attPct+'%'}</div><div class="stat-sub">${attPct===null?'Not marked yet this month':attP+' of '+attT+' days present'}</div></div>
   </div>
 
@@ -1998,15 +2027,23 @@ function renderParentDashboard(){
 };
 
 /* ---------------- STUDENTS ---------------- */
+// v2.5: count the DISTINCT class+section pairs students actually sit in
+// (not the classes list) — the live school has 10 students in 10 sections.
+function distinctSectionCount(students){
+  return new Set((students||[]).map(s=>String(s.cls)+'-'+String(s.sec))).size;
+}
 let currentClassFilter = '';
+let currentStatusFilter = ''; // v2.5: Status filter for the Students directory
 RENDER.students = function(filterText){
   filterText = (filterText||'').toLowerCase();
+  const nSec = distinctSectionCount(DB.students);
   content().innerHTML = `
   <div class="section-title">Student Directory</div>
-  <div class="section-sub">${DB.students.length} students enrolled across ${DB.classes.length} classes.</div>
+  <div class="section-sub">${DB.students.length} student${DB.students.length===1?'':'s'} enrolled across ${nSec} section${nSec===1?'':'s'}.</div>
   <div class="toolbar">
     <div class="field"><input id="stuFilter" placeholder="Filter by name or roll no…" value="${escapeHtml(filterText||'')}" oninput="renderStudentRows(this.value)"></div>
     <div class="field"><select onchange="currentClassFilter=this.value;renderStudentRows(document.getElementById('stuFilter').value);"><option value="">All Classes</option>${DB.classes.map(c=>`<option value="${escapeHtml(c)}" ${currentClassFilter===c?'selected':''}>Class ${escapeHtml(c)}</option>`).join('')}</select></div>
+    <div class="field"><select onchange="currentStatusFilter=this.value;renderStudentRows(document.getElementById('stuFilter').value);"><option value="">All statuses</option>${['Active','Left','Alumni','Struck-off'].map(st=>`<option value="${st}" ${currentStatusFilter===st?'selected':''}>${st}</option>`).join('')}</select></div>
     <div class="spacer"></div>
     <button class="btn btn-ghost" onclick="openBulkImport()">${icon('upload')} Import from Excel</button>
     <button class="btn btn-ghost" onclick="openPromoteModal()">Promote / New Session</button>
@@ -2019,11 +2056,22 @@ RENDER.students = function(filterText){
   `;
   renderStudentRows(filterText);
 };
+// v2.5: a Left student's leaving certificate, linked from the Status cell
+// of the Students directory — looks up the stored leaving certificate for
+// that student and links it to printCertificate(). Returns '' for any other
+// status, or when no leaving certificate exists for the student.
+function leavingCertLinkFor(s){
+  if(!s || s.status!=='Left') return '';
+  const lc = (DB.certificates||[]).find(c=>c.type==='leaving' && String(c.studentId)===String(s.id));
+  if(!lc) return '';
+  return `<br><a href="javascript:void(0)" onclick="printCertificate('${lc.id}')" style="font-size:11.5px;">Leaving cert ${escapeHtml(lc.certNo||'')}</a>`;
+}
 function renderStudentRows(filterText){
   filterText = (filterText||'').toLowerCase();
   const rows = DB.students.filter(s=>
     (!filterText || String(s.name||'').toLowerCase().includes(filterText) || String(s.roll||'').toLowerCase().includes(filterText)) &&
-    (!currentClassFilter || s.cls===currentClassFilter)
+    (!currentClassFilter || s.cls===currentClassFilter) &&
+    (!currentStatusFilter || s.status===currentStatusFilter)
   );
   const tbody = document.getElementById('studentTableBody');
   if(!tbody) return;
@@ -2034,7 +2082,7 @@ function renderStudentRows(filterText){
         <td>${escapeHtml(s.parent)}</td>
         <td class="tabular">${escapeHtml(s.phone)}</td>
         <td class="tabular">${studentDues(s)>0?`<span style="color:var(--danger);font-weight:700;">${fmt(studentDues(s))}</span>`:'<span style="color:var(--success);font-weight:700;">Cleared</span>'}</td>
-        <td><span class="badge ${s.status==='Active'?'success':'neutral'}">${escapeHtml(s.status)}</span></td>
+        <td><span class="badge ${s.status==='Active'?'success':'neutral'}">${escapeHtml(s.status)}</span>${leavingCertLinkFor(s)}</td>
         <td>
           <button class="icon-btn" aria-label="View ${escapeHtml(s.name)}" onclick="openViewStudent('${s.id}')">${icon('eye')}</button>
           <button class="icon-btn" aria-label="Edit ${escapeHtml(s.name)}" onclick="openEditStudent('${s.id}')">${icon('edit')}</button>
@@ -2884,7 +2932,10 @@ function setAtt(id,val){
 // Monthly register + per-student % (P1-3)
 function renderAttendanceRegister(){
   const [y, m] = attDate.split('-').map(Number);
-  const daysInMonth = new Date(y, m, 10).getDate();
+  // v2.5: the old code passed a hard-coded day 10 as the day-of-month, so
+  // getDate() always returned 10 and days 11–31 never rendered. Day 0 of
+  // the (1-based) month m is the last day of m.
+  const daysInMonth = new Date(y, m, 0).getDate();
   const roster = DB.students.filter(s=>s.cls===editingAttClass);
   const monthRecs = (DB.attendance||[]).filter(a=>a.cls===editingAttClass && a.date.startsWith(attDate.slice(0,7)));
   const dayMap = {};
@@ -2916,7 +2967,7 @@ function renderAttendanceRegister(){
         }).join('');
         const pct = total ? Math.round(p/total*100) : null;
         return `<tr><td>${escapeHtml(st.name)} <span style="color:var(--slate-soft);font-size:11px;">(${escapeHtml(st.roll)})</span></td>${cells}<td style="text-align:center;font-weight:800;">${pct===null?'—':pct+'%'}</td></tr>`;
-      }).join('') || '<tr><td colspan="32" style="text-align:center;padding:24px;color:var(--slate-soft);">No students in this class.</td></tr>'}
+      }).join('') || '<tr><td colspan="'+(daysInMonth+2)+'" style="text-align:center;padding:24px;color:var(--slate-soft);">No students in this class.</td></tr>'}
     </tbody>
   </table></div>`;
 }
@@ -2995,16 +3046,35 @@ async function saveAttendance(){
    (data || body) and its sanitize hook cleans only `records`, so the
    field survives saves/heals with NO backend change. Demo mode persists
    it via saveDB(); cloud mode via apiUpdate('attendance', id,
-   {alertsSent}). Parents never see this (RENDER.attendance routes them
+   {alertsSent}). v2.5: the EXACT text that was opened is kept alongside
+   as alertMessages: {studentId: messageText} — same survival guarantees
+   (sanitize spreads ...data and rewrites only `records`; the heal PUT
+   sends {records} only and the backend merges), so the table can show
+   the sent text and Re-open can resend the same words even after the
+   template is edited. Parents never see this (RENDER.attendance routes them
    to renderParentAttendance, and sendAbsentAlert refuses Parent too). */
 function absentAlertDateText(dateStr){
   const d = new Date((dateStr||'')+'T00:00:00');
   if(isNaN(d)) return dateStr||'—';
   return d.toLocaleDateString('en-GB',{day:'2-digit',month:'long',year:'numeric'});
 }
+// Default absent-alert template, with placeholders. Shown in
+// Settings → Parent Messages when no custom template is saved. The
+// no-template branch of absentAlertText() below builds the live message
+// by concatenation and is byte-identical to the v2.4.1 message.
+const DEFAULT_ABSENT_ALERT_TEMPLATE = 'Dear Parent, this is to inform you that {name} (Class {class}, Roll No. {roll}) was absent from school today, {date}. Kindly contact the school office if you need any assistance. — {school}';
 function absentAlertText(s, dateStr){
   const clsLabel = s.sec ? s.cls+'-'+s.sec : s.cls;
   const school = (DB.settings && DB.settings.schoolName) || '';
+  const tpl = (DB.settings && typeof DB.settings.absentAlertTemplate === 'string') ? DB.settings.absentAlertTemplate.trim() : '';
+  if(tpl){
+    // Custom template: substitute all five placeholders. A template that
+    // ends in " — {school}" with no school name on file loses the
+    // dangling dash instead of printing it.
+    let text = tpl.split('{name}').join(s.name).split('{class}').join(clsLabel).split('{roll}').join(String(s.roll)).split('{date}').join(absentAlertDateText(dateStr)).split('{school}').join(school);
+    if(!school) text = text.replace(/ —\s*$/, '');
+    return text;
+  }
   return 'Dear Parent, this is to inform you that '+s.name+' (Class '+clsLabel+', Roll No. '+s.roll+') was absent from school today, '+absentAlertDateText(dateStr)+'. Kindly contact the school office if you need any assistance.'+(school ? ' — '+school : '');
 }
 // Every student marked Absent on `dateKey`, across ALL classes with a saved
@@ -3025,7 +3095,12 @@ function absentStudentsForDate(dateKey){
     const sid = k.slice(k.lastIndexOf('|')+1);
     const s = (DB.students||[]).find(x=>String(x.id)===String(sid));
     if(!s) return;
-    out.push({ student:s, sentAt: sentMap[String(sid)]||null });
+    // v2.5: the exact text already sent for this student, from the row
+    // holding their mark (null for alerts sent before v2.5 stored it —
+    // e.g. Fatima's 9 Dec alert — which regenerate from the template).
+    const holdRow = attendanceRowForStudent(dateKey, s);
+    const storedText = (holdRow && holdRow.alertMessages && typeof holdRow.alertMessages[String(s.id)] === 'string') ? holdRow.alertMessages[String(s.id)] : null;
+    out.push({ student:s, sentAt: sentMap[String(sid)]||null, storedText });
   });
   out.sort((a,b)=> String(a.student.cls).localeCompare(String(b.student.cls)) || String(a.student.name).localeCompare(String(b.student.name)));
   return out;
@@ -3046,8 +3121,13 @@ function absentAlertsHTML(){
   const rows = list.map(e=>{
     const s = e.student;
     const number = toWhatsAppNumber(s.phone);
+    // v2.5 Message column: the exact text already sent (stored on the row),
+    // or the live preview of what would be sent now (template/default).
+    // Stored text wins for sent alerts so an edited template never rewrites
+    // history; unsent alerts and pre-v2.5 alerts preview the current text.
+    const msgText = e.storedText || absentAlertText(s, attDate);
     const action = e.sentAt
-      ? '<span class="badge success">WhatsApp opened ✓</span>'
+      ? `<span class="badge success">WhatsApp opened ✓</span> <button class="btn btn-ghost btn-sm" onclick="reopenAbsentAlert('${s.id}','${attDate}')">Re-open</button>`
       : number
         ? `<button class="btn btn-gold btn-sm" onclick="sendAbsentAlert('${s.id}','${attDate}')">Send on WhatsApp</button>`
         : '<span style="color:var(--slate-soft);font-size:12px;">—</span>';
@@ -3056,6 +3136,7 @@ function absentAlertsHTML(){
       <td>Class ${escapeHtml(s.cls)}${s.sec?'-'+escapeHtml(s.sec):''}</td>
       <td class="tabular">${escapeHtml(s.roll)}</td>
       <td class="tabular">${s.phone?escapeHtml(s.phone):'<span style="color:var(--slate-soft);">No phone on record</span>'}</td>
+      <td style="font-size:12.5px;line-height:1.5;min-width:260px;">${escapeHtml(msgText)}</td>
       <td id="absAlert-${s.id}" style="white-space:nowrap;">${action}</td>
     </tr>`;
   }).join('');
@@ -3064,7 +3145,7 @@ function absentAlertsHTML(){
     <h3 style="margin:0 0 4px;font-family:'Fraunces';font-size:17px;color:var(--ink);">Absent Alerts — ${friendlyDate(attDate)}</h3>
     <div class="section-sub" style="margin:0 0 10px;">${list.length} student${list.length===1?'':'s'} marked absent today (all classes). Tap "Send on WhatsApp" to open a chat with the parent — nothing is sent automatically.</div>
     <div class="table-wrap"><table>
-      <thead><tr><th>Student</th><th>Class</th><th>Roll No.</th><th>Guardian Phone</th><th></th></tr></thead>
+      <thead><tr><th>Student</th><th>Class</th><th>Roll No.</th><th>Guardian Phone</th><th>Message</th><th></th></tr></thead>
       <tbody>${rows}</tbody>
     </table></div>
   </div>`;
@@ -3081,22 +3162,46 @@ async function sendAbsentAlert(studentId, dateKey){
   const clean = cleanAttendanceRecords(row.cls, row.records||{}).cleaned;
   if(clean[String(s.id)]!=='A'){ toast(s.name+' is not marked absent on '+friendlyDate(date)+'.'); return; }
   // Tap-only send: window.open runs ONLY here, never on render or save.
-  window.open('https://wa.me/'+number+'?text='+encodeURIComponent(absentAlertText(s, date)), '_blank');
+  const text = absentAlertText(s, date);
+  window.open('https://wa.me/'+number+'?text='+encodeURIComponent(text), '_blank');
   const sentAt = new Date().toISOString();
   row.alertsSent = { ...(row.alertsSent||{}), [String(s.id)]: sentAt };
+  // v2.5: keep the EXACT text that was opened, so the alerts table can show
+  // it afterwards and Re-open resends the same words even if the template
+  // is edited later. Survives the backend sanitize hook (it only rewrites
+  // `records`) and the heal PUT (records-only, backend merges) — verified
+  // against server.js, no server change needed.
+  row.alertMessages = { ...(row.alertMessages||{}), [String(s.id)]: text };
   if(cloudMode && row.id){
     // apiUpdate toasts on failure; the local mark stays (the chat was
     // opened) and the next load re-reads the row from the server.
-    await apiUpdate('attendance', row.id, { alertsSent: row.alertsSent });
+    await apiUpdate('attendance', row.id, { alertsSent: row.alertsSent, alertMessages: row.alertMessages });
   }
   saveDB();
-  // Flip the button to "WhatsApp opened ✓" in place — no full re-render, so
+  // Flip the button to "WhatsApp opened ✓" + Re-open in place — no full re-render, so
   // unsaved marks the teacher is still working on are never wiped.
   const cell = document.getElementById('absAlert-'+s.id);
-  if(cell) cell.innerHTML = '<span class="badge success">WhatsApp opened ✓</span>';
+  if(cell) cell.innerHTML = '<span class="badge success">WhatsApp opened ✓</span> <button class="btn btn-ghost btn-sm" onclick="reopenAbsentAlert(\''+s.id+'\',\''+date+'\')">Re-open</button>';
   const markEl = document.getElementById('attAlertSent-'+s.id);
   if(markEl) markEl.innerHTML = '<span class="badge success">WhatsApp opened ✓</span>';
   toast('WhatsApp opened for '+s.name+' ✓');
+}
+// Re-open an already-sent alert with the EXACT text that was sent (stored
+// on the row by sendAbsentAlert). Alerts sent before v2.5 have no stored
+// text, so they regenerate from the current template instead. Never touches
+// alertsSent — the alert was already opened once.
+async function reopenAbsentAlert(studentId, dateKey){
+  if(DB.user && DB.user.role==='Parent'){ toast('Not authorized'); return; }
+  const s = (DB.students||[]).find(x=>String(x.id)===String(studentId));
+  if(!s){ toast('Student not found'); return; }
+  const number = toWhatsAppNumber(s.phone);
+  if(!number){ toast('⚠️ No valid parent phone number for '+s.name+' — add one in the student record first.'); return; }
+  const date = dateKey || attDate || todayLocalISO();
+  const row = attendanceRowForStudent(date, s);
+  const stored = (row && row.alertMessages && typeof row.alertMessages[String(s.id)] === 'string') ? row.alertMessages[String(s.id)] : null;
+  const text = stored || absentAlertText(s, date);
+  window.open('https://wa.me/'+number+'?text='+encodeURIComponent(text), '_blank');
+  toast('WhatsApp re-opened for '+s.name+' ✓');
 }
 
 /* ---------------- EXAMS ---------------- */
@@ -3254,15 +3359,17 @@ function certificateHTML(cert){
   </table>`;
   let body = '';
   if(cert.type === 'leaving'){
-    // Truthful departure wording (v2.4.1): the snapshot's studentStatus is
-    // the state at issue time. A student who had left gets "left the school
-    // on …"; a student still Active gets "is due to leave …" — never a
-    // completed departure for someone still enrolled. `was`/`verb` above
-    // follow the same rule ("was/is a student").
+    // Truthful departure wording (v2.5): a Leaving certificate ALWAYS says
+    // "was a student of this school" — the certificate is about a departure,
+    // even when the student is still Active in the register and due to leave
+    // (that case must never read "is a student", which contradicts the
+    // leaving itself). The departure sentence still follows the snapshot's
+    // studentStatus: Left → "left the school on …", Active → "is due to
+    // leave …".
     const leftSentence = was
       ? `${p.subj} left the school on <b>${escapeHtml(friendlyDate(cert.leavingDate))}</b>.`
       : `${p.subj} is due to leave the school on <b>${escapeHtml(friendlyDate(cert.leavingDate))}</b>.`;
-    body = `<p style="font-size:14px;line-height:2;">This is to certify that <b>${escapeHtml(name)}</b>, ${p.child} of <b>${escapeHtml(father)}</b>, ${verb} a student of this school. ${p.subj} was admitted on <b>${escapeHtml(friendlyDate(cert.joinDate))}</b> and attended <b>${escapeHtml(clsLine)}</b> (last class attended). ${leftSentence}</p>
+    body = `<p style="font-size:14px;line-height:2;">This is to certify that <b>${escapeHtml(name)}</b>, ${p.child} of <b>${escapeHtml(father)}</b>, was a student of this school. ${p.subj} was admitted on <b>${escapeHtml(friendlyDate(cert.joinDate))}</b> and attended <b>${escapeHtml(clsLine)}</b> (last class attended). ${leftSentence}</p>
     <p style="font-size:14px;line-height:2;">Reason for leaving: <b>${escapeHtml(cert.reason || '—')}</b></p>
     <p style="font-size:14px;line-height:2;">Conduct and character during ${p.poss.toLowerCase()} stay at the school: <b>${escapeHtml(cert.conduct || '—')}</b></p>`;
   } else if(cert.type === 'bonafide'){
@@ -4261,7 +4368,7 @@ RENDER.fees = function(){
   <div class="section-sub">Fee structure, challans, receipts and dues tracking${isParent?'':' and school expenses'}. Payments are recorded manually (Cash / Bank / JazzCash / EasyPaisa) — there is no online payment gateway yet.</div>
 
   <div class="grid g3" style="margin-bottom:16px;">
-    <div class="card accent"><h3>${isParent?'Paid This Month — '+escapeHtml(childName):'Collected This Month'}</h3><div class="stat-num tabular">${fmt(totalCollected)}</div><div class="stat-sub">${fmt(totalCollectedAllTime)} ${isParent?'paid all time':'collected all time'}</div></div>
+    <div class="card accent"><h3>${isParent?'Paid This Month — '+escapeHtml(childName):'Collected This Month'}</h3><div class="stat-num tabular">${fmt(totalCollected)}</div><div class="stat-sub">All time: ${fmt(totalCollectedAllTime)} ${isParent?'paid':'collected'}</div></div>
     <div class="card accent"><h3>${isParent?'Outstanding Dues — '+escapeHtml(childName):'Outstanding Dues'}</h3><div class="stat-num tabular" style="color:var(--danger)">${fmt(totalDue)}</div></div>
     <div class="card accent"><h3>${isParent?'Fee Records — '+escapeHtml(childName):'Net Balance — all time (Income − Expenses)'}</h3><div class="stat-num tabular">${isParent?scopedFees.length:fmt(totalCollectedAllTime+totalRegistrations+totalMaterials-totalExpenses)}</div></div>
   </div>
@@ -4846,12 +4953,13 @@ function openCollectFee(){
       </div>
       <div class="grid g2">
         <div class="field"><label>Fee Month</label><select id="cfMonth" onchange="cfPrefillAmount(document.getElementById('cfStudent').value)">${monthOptions.map((m)=>`<option value="${m}" ${m===currentMonthLabel?'selected':''}>${m}</option>`).join('')}</select></div>
-        <div class="field"><label>Amount (PKR)</label><input type="text" inputmode="decimal" id="cfAmount" placeholder="6000" value=""></div>
+        <div class="field"><label>Amount (PKR)</label><input type="text" inputmode="decimal" id="cfAmount" placeholder="6000" value="" oninput="cfRefreshState()"></div>
       </div>
+      <div id="cfBalanceLine" style="font-size:12.5px;color:var(--slate-soft);margin:2px 0 4px;"></div>
       <div class="field"><label>Method</label><select id="cfMethod"><option>Cash</option><option>Bank</option><option>JazzCash</option><option>EasyPaisa</option></select></div>
       <div style="font-size:11.5px;color:var(--slate-soft);">Amount auto-fills from the student's assigned monthly fee. Due date is set to the 1st of the selected month.</div>
     </div>
-    <div class="modal-foot"><button class="btn btn-ghost" onclick="closeModal()">Cancel</button><button class="btn btn-primary" style="width:auto;" onclick="saveFee()">Record Payment</button></div>
+    <div class="modal-foot"><button class="btn btn-ghost" onclick="closeModal()">Cancel</button><button class="btn btn-primary" id="cfRecordBtn" style="width:auto;" onclick="saveFee()">Record Payment</button></div>
   `);
   // v2.3.1: fill the amount exactly the way a student/month change does
   // (remaining bill balance, else monthly fee net of concession). The old
@@ -4869,6 +4977,37 @@ function cfPrefillAmount(studentId){
   const monthEl = document.getElementById('cfMonth');
   const rec = monthEl ? (DB.fees||[]).find(f=>String(f.studentId)===String(s.id) && f.month===monthEl.value) : null;
   amtField.value = rec ? Math.max(0,(Number(rec.amount)||0)-(Number(rec.paid)||0)) : studentMonthlyFee(s);
+  cfRefreshState(); // v2.5: balance line + Record button state follow every change
+}
+// v2.5: balance for the Collect Fee modal. A saved bill for the month caps
+// at its remaining balance; with no bill, the cap is the monthly fee plus
+// any stored dues (the same cap saveFee enforces on the no-record path).
+function cfBalanceFor(s, month){
+  const rec = (DB.fees||[]).find(f=>String(f.studentId)===String(s.id) && f.month===month);
+  if(rec) return { balance: Math.max(0,(Number(rec.amount)||0)-(Number(rec.paid)||0)), hasRecord:true };
+  return { balance: Math.max(0, studentMonthlyFee(s) + (Number(s.dues)||0)), hasRecord:false };
+}
+// v2.5: refresh the balance line and the Record Payment button whenever the
+// student, month or typed amount changes. Fully paid → "Fully paid ✓" and
+// the button is disabled; Rs 0 / blank / over-balance amounts also disable
+// it upfront (saveFee still refuses them as the backstop).
+function cfRefreshState(){
+  const stuEl = document.getElementById('cfStudent');
+  const monthEl = document.getElementById('cfMonth');
+  const amtField = document.getElementById('cfAmount');
+  const line = document.getElementById('cfBalanceLine');
+  const btn = document.getElementById('cfRecordBtn');
+  if(!stuEl || !monthEl || !amtField) return;
+  const s = DB.students.find(x=>String(x.id)===String(stuEl.value));
+  if(!s) return;
+  const { balance } = cfBalanceFor(s, monthEl.value);
+  const amt = parseNum(amtField.value);
+  if(line){
+    line.innerHTML = balance<=0
+      ? '<b style="color:#1a7f37;">Fully paid ✓ — no balance due for '+escapeHtml(monthEl.value)+'.</b>'
+      : 'Remaining balance for '+escapeHtml(monthEl.value)+': <b>'+fmt(balance)+'</b>';
+  }
+  if(btn) btn.disabled = balance<=0 || !Number.isFinite(amt) || amt<=0 || amt>balance;
 }
 async function saveFee(){
   const raw = document.getElementById('cfStudent').value;
@@ -4900,6 +5039,12 @@ async function saveFee(){
     toast('Payment of '+fmt(amt)+' recorded ✓'+(balance-amt>0?' — '+fmt(balance-amt)+' still due for '+month:' — '+month+' is now fully paid'));
     return;
   }
+  // v2.5: no-record path cap — monthly fee plus stored dues. Without this a
+  // payment larger than what the student owes would create an overpaid fee
+  // record and push dues negative (clamped). The existing-record path above
+  // already caps at the bill balance.
+  const cap = studentMonthlyFee(stu) + (Number(stu.dues)||0);
+  if(amt > cap){ toast('Amount exceeds the balance of '+fmt(cap)+' for '+month+' (monthly fee + outstanding dues).'); return; }
   const [monthName, year] = month.split(' ');
   const monthIndex = ['January','February','March','April','May','June','July','August','September','October','November','December'].indexOf(monthName);
   const dueDate = localISODate(Number(year), monthIndex, 1);
@@ -4987,7 +5132,7 @@ RENDER.staff = function(){
   const monthPayruns = (DB.payruns||[]).filter(p=>p.month===payMonth);
   content().innerHTML = `
   <div class="section-title">Staff &amp; Payroll</div>
-  <div class="section-sub">${DB.staff.length} employees on record.</div>
+  <div class="section-sub">${DB.staff.length} employee${DB.staff.length===1?'':'s'} on record.</div>
   <div class="toolbar"><div class="spacer"></div><button class="btn btn-gold" onclick="openAddStaff()">${icon('plus')} Add Staff</button></div>
   <div class="table-wrap"><table>
     <thead><tr><th>Name</th><th>Role</th><th>Subject</th><th>Phone</th><th>Monthly Salary</th><th>Status</th><th></th></tr></thead>
@@ -5772,23 +5917,40 @@ async function hwDownloadPDF(id){
     toast('Downloaded ✓');
   }catch(e){ toast('⚠️ Could not generate PDF: '+e.message); }
 }
+// v2.5: the plain-text homework message used when a browser cannot share
+// a PDF file — class, subject, title (if any), due date, description (if
+// any) and school name. No PDF is generated or downloaded on this path,
+// and nothing claims one was.
+function hwWhatsAppText(h){
+  return [
+    'Homework — Class '+h.cls+' · '+h.subject,
+    h.title ? 'Title: '+h.title : null,
+    'Due: '+friendlyDate(h.due),
+    h.desc ? h.desc : null,
+    '— '+DB.settings.schoolName
+  ].filter(Boolean).join('\n');
+}
 async function hwShareWhatsApp(id){
   const h = DB.homework.find(x=>String(x.id)===String(id));
+  // No file sharing on this browser at all — skip the PDF entirely and
+  // send the homework details as plain WhatsApp text. (v2.5: the old
+  // fallback downloaded a PDF the user never asked for and told them to
+  // attach it.)
+  if(!navigator.canShare){
+    window.open('https://wa.me/?text='+encodeURIComponent(hwWhatsAppText(h)), '_blank');
+    toast('WhatsApp opened — homework details included in the message.');
+    return;
+  }
   toast('Preparing homework…');
   try{
     const blob = await hwGeneratePdfBlob(h);
     const file = new File([blob], 'homework-class'+h.cls+'.pdf', { type:'application/pdf' });
-    if(navigator.canShare && navigator.canShare({ files:[file] })){
+    if(navigator.share && navigator.canShare({ files:[file] })){
       await navigator.share({ files:[file], title:'Homework — Class '+h.cls, text:'Class '+h.cls+' '+h.subject+' homework from '+DB.settings.schoolName });
       toast('Shared ✓');
     } else {
-      const a = document.createElement('a');
-      a.href = URL.createObjectURL(blob);
-      a.download = file.name;
-      a.click();
-      const msg = encodeURIComponent(`Class ${h.cls} — ${h.subject} homework (Due ${h.due}) from ${DB.settings.schoolName}. PDF downloaded, please attach it here.`);
-      window.open('https://wa.me/?text='+msg, '_blank');
-      toast('PDF downloaded — WhatsApp opened, attach it manually.');
+      window.open('https://wa.me/?text='+encodeURIComponent(hwWhatsAppText(h)), '_blank');
+      toast('WhatsApp opened — homework details included in the message.');
     }
   }catch(e){ toast('⚠️ Could not share: '+e.message); }
 }
@@ -6492,6 +6654,15 @@ RENDER.settings = function(){
     </div>
 
     <div class="card">
+      <div class="card-head"><h2>Parent Messages</h2><div class="sub">WhatsApp message templates sent to parents.</div></div>
+      <div class="field"><label>Absent Alert Message</label>
+        <textarea id="stAbsentTemplate" rows="4">${escapeHtml((DB.settings.absentAlertTemplate && DB.settings.absentAlertTemplate.trim()) ? DB.settings.absentAlertTemplate : DEFAULT_ABSENT_ALERT_TEMPLATE)}</textarea>
+        <div style="font-size:12px;color:var(--slate-soft);margin-top:6px;line-height:1.6;">Use {name}, {class}, {roll}, {date} and {school} — they are replaced with the student's details when the message is sent. Messages already sent keep the exact text they were sent with, even if you edit the template later.</div>
+      </div>
+      <button class="btn btn-ghost" onclick="saveSettings()">Save Message Template</button>
+    </div>
+
+    <div class="card">
       <div class="card-head"><h2>Payment Details</h2><div class="sub">Printed on fee challans so parents know where to pay.</div></div>
       <div class="field"><label>Bank Account (e.g. HBL — Minhas Academy, 0123-4567890)</label><input id="pdBank" value="${escapeHtml((DB.paymentDetails||{}).bankAccount||'')}"></div>
       <div class="field"><label>EasyPaisa Number</label><input id="pdEasypaisa" value="${escapeHtml((DB.paymentDetails||{}).easypaisa||'')}"></div>
@@ -6621,57 +6792,94 @@ function trashLabel(collection, row){
 // that are live when the load finishes (a re-render mid-load used to strand
 // the results in a detached node while the panel still said "Loading…").
 const TRASH_FETCH_TIMEOUT_MS = 25000; // per request; the backend is already warm by the time Settings opens
+const TRASH_COLD_START_RETRY_MS = 8000; // one automatic retry after a total cold-start failure (v2.5)
 let trashLoadRun = 0; // generation counter — only the newest load may paint
 async function loadTrashAndActivity(opts){
   const run = ++trashLoadRun;
   const timeoutMs = (opts && opts.timeoutMs) || TRASH_FETCH_TIMEOUT_MS;
+  const retried = !!(opts && opts.retried); // v2.5: the one automatic cold-start retry
   // Independent: a slow trash load can no longer block the activity log.
-  await Promise.allSettled([loadTrashPanel(timeoutMs, run), loadActivityPanel(timeoutMs, run)]);
+  await Promise.allSettled([loadTrashPanel(timeoutMs, run, retried), loadActivityPanel(timeoutMs, run)]);
 }
-async function loadTrashPanel(timeoutMs, run){
+async function loadTrashPanel(timeoutMs, run, retried){
   if(!document.getElementById('trashList')) return; // user navigated away from Settings
+  let groups = [];
+  let failed = 0;
+  // v2.5: paint the groups collected so far after EVERY collection
+  // resolves, so on a cold backend the panel fills in group by group
+  // instead of sitting on "Loading…" until the slowest fetch finishes.
+  // While nothing has arrived yet the "Loading trash…" placeholder stays.
+  // The generation guard still applies: only the newest load may paint.
+  const paintGroups = (done)=>{
+    const trashEl = document.getElementById('trashList');
+    if(!trashEl || run !== trashLoadRun) return;
+    if(!groups.length && !done) return; // nothing to show yet — keep the placeholder
+    const failedNote = failed ? '<div style="font-size:12.5px;color:var(--danger);margin-top:8px;">'+failed+' section'+(failed===1?'':'s')+' could not be loaded — check your connection and press Refresh to try again.</div>' : '';
+    const pendingNote = !done ? '<div style="font-size:12.5px;color:var(--slate-soft);margin-top:8px;">Loading the rest…</div>' : '';
+    trashEl.innerHTML = groups.map(g => `
+      <div style="margin-bottom:12px;">
+        <div style="font-size:12px;font-weight:800;letter-spacing:.4px;text-transform:uppercase;color:var(--slate-soft);margin-bottom:6px;">${escapeHtml(g.label)} (${g.rows.length})</div>
+        ${g.rows.map(row => `
+          <div style="display:flex;align-items:center;gap:10px;padding:8px 10px;border:1px solid var(--line);border-radius:8px;margin-bottom:6px;">
+            <div style="flex:1;min-width:0;">
+              <div style="font-size:13.5px;font-weight:600;color:var(--ink);overflow:hidden;text-overflow:ellipsis;white-space:nowrap;">${escapeHtml(trashLabel(g.endpoint, row))}</div>
+              <div style="font-size:11.5px;color:var(--slate-soft);">Deleted ${escapeHtml(fmtTrashDate(row.deletedAt))}</div>
+            </div>
+            <button class="btn btn-ghost btn-sm" onclick="trashRestore('${escapeHtml(g.endpoint)}','${escapeHtml(row.id)}')">Restore</button>
+            <button class="btn btn-danger btn-sm" onclick="trashPurge('${escapeHtml(g.endpoint)}','${escapeHtml(row.id)}')">Delete forever</button>
+          </div>`).join('')}
+      </div>`).join('') + failedNote + pendingNote;
+  };
   try{
-    let groups = [];
-    let failed = 0;
     if(cloudMode){
-      const results = await Promise.allSettled(TRASH_COLLECTIONS.map(c => apiFetch('/'+c.endpoint+'?deleted=true', { timeoutMs })));
-      results.forEach((r, i) => {
-        if(r.status === 'fulfilled' && Array.isArray(r.value) && r.value.length){
-          groups.push({ label: TRASH_COLLECTIONS[i].label, endpoint: TRASH_COLLECTIONS[i].endpoint, rows: r.value });
-        } else if(r.status === 'rejected'){
+      const total = TRASH_COLLECTIONS.length;
+      // Fire all collections at once, but paint each one as it resolves —
+      // never await the whole set before showing anything.
+      const jobs = TRASH_COLLECTIONS.map(c => apiFetch('/'+c.endpoint+'?deleted=true', { timeoutMs })
+        .then(v=>{
+          if(Array.isArray(v) && v.length) groups.push({ label: c.label, endpoint: c.endpoint, rows: v });
+          paintGroups(false);
+        })
+        .catch(()=>{
           failed++; // never silently swallowed: a failed section is reported below
+          paintGroups(false);
+        }));
+      await Promise.all(jobs);
+      // Re-query the element at paint time: RENDER.settings() may have
+      // replaced it while the fetch was in flight.
+      const trashEl = document.getElementById('trashList');
+      if(!trashEl || run !== trashLoadRun) return; // navigated away, or a newer load started
+      const failedNote = failed ? '<div style="font-size:12.5px;color:var(--danger);margin-top:8px;">'+failed+' section'+(failed===1?'':'s')+' could not be loaded — check your connection and press Refresh to try again.</div>' : '';
+      if(!groups.length){
+        if(failed === total){
+          // Every fetch failed — almost always a cold Render backend, not a
+          // dead one. Say so and retry once automatically instead of
+          // leaving a dead-end error that needs a manual Refresh.
+          if(!retried){
+            trashEl.innerHTML = '<div style="font-size:13px;color:var(--slate-soft);">Warming up the server… retrying automatically.</div>';
+            setTimeout(()=>{ if(run === trashLoadRun) loadTrashAndActivity({ timeoutMs, retried:true }); }, TRASH_COLD_START_RETRY_MS);
+          }else{
+            trashEl.innerHTML = '<div style="font-size:13px;color:var(--danger);">Could not load trash — the server did not answer. Check your connection and press Refresh to try again.</div>';
+          }
+        }else{
+          trashEl.innerHTML = '<div style="font-size:13px;color:var(--slate-soft);">Trash is empty — nothing has been deleted.</div>' + failedNote;
         }
-      });
+        return;
+      }
+      paintGroups(true);
     }else{
       if(!Array.isArray(DB.trash)) DB.trash = [];
       TRASH_COLLECTIONS.forEach(c => {
         const rows = DB.trash.filter(t=>t.collection===c.endpoint).map(t=>({ ...t.row, deletedAt: t.deletedAt }));
         if(rows.length) groups.push({ label: c.label, endpoint: c.endpoint, rows });
       });
-    }
-    // Re-query the element at paint time: RENDER.settings() may have
-    // replaced it while the fetch was in flight.
-    const trashEl = document.getElementById('trashList');
-    if(!trashEl || run !== trashLoadRun) return; // navigated away, or a newer load started
-    const failedNote = failed ? '<div style="font-size:12.5px;color:var(--danger);margin-top:8px;">'+failed+' section'+(failed===1?'':'s')+' could not be loaded — check your connection and press Refresh to try again.</div>' : '';
-    if(!groups.length){
-      trashEl.innerHTML = failed
-        ? '<div style="font-size:13px;color:var(--danger);">Could not load trash — the server did not answer. Check your connection and press Refresh to try again.</div>'
-        : '<div style="font-size:13px;color:var(--slate-soft);">Trash is empty — nothing has been deleted.</div>';
-    }else{
-      trashEl.innerHTML = groups.map(g => `
-        <div style="margin-bottom:12px;">
-          <div style="font-size:12px;font-weight:800;letter-spacing:.4px;text-transform:uppercase;color:var(--slate-soft);margin-bottom:6px;">${escapeHtml(g.label)} (${g.rows.length})</div>
-          ${g.rows.map(row => `
-            <div style="display:flex;align-items:center;gap:10px;padding:8px 10px;border:1px solid var(--line);border-radius:8px;margin-bottom:6px;">
-              <div style="flex:1;min-width:0;">
-                <div style="font-size:13.5px;font-weight:600;color:var(--ink);overflow:hidden;text-overflow:ellipsis;white-space:nowrap;">${escapeHtml(trashLabel(g.endpoint, row))}</div>
-                <div style="font-size:11.5px;color:var(--slate-soft);">Deleted ${escapeHtml(fmtTrashDate(row.deletedAt))}</div>
-              </div>
-              <button class="btn btn-ghost btn-sm" onclick="trashRestore('${escapeHtml(g.endpoint)}','${escapeHtml(row.id)}')">Restore</button>
-              <button class="btn btn-danger btn-sm" onclick="trashPurge('${escapeHtml(g.endpoint)}','${escapeHtml(row.id)}')">Delete forever</button>
-            </div>`).join('')}
-        </div>`).join('') + failedNote;
+      const trashEl = document.getElementById('trashList');
+      if(!trashEl || run !== trashLoadRun) return;
+      if(!groups.length){
+        trashEl.innerHTML = '<div style="font-size:13px;color:var(--slate-soft);">Trash is empty — nothing has been deleted.</div>';
+      }else{
+        paintGroups(true);
+      }
     }
   }catch(e){
     const trashEl = document.getElementById('trashList');
@@ -6946,6 +7154,9 @@ async function saveSettings(){
   DB.academicYear = document.getElementById('stYear')?.value || DB.academicYear;
   DB.gradeScale = document.getElementById('stGradeScale')?.value || DB.gradeScale;
   DB.settings.primary = tempPrimary; DB.settings.gold = tempGold;
+  // v2.5: absent-alert template (empty = use the built-in default message).
+  const tplEl = document.getElementById('stAbsentTemplate');
+  if(tplEl) DB.settings.absentAlertTemplate = tplEl.value.trim();
   applyBranding();
   if(cloudMode){
     let okSchool = true;

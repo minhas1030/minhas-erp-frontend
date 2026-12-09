@@ -155,6 +155,17 @@ a{color:inherit;}
 #app-screen{display:none;height:100vh;}
 #app-screen.active{display:flex;}
 
+/* ================= SESSION RESTORE SPLASH (v2.3.1, P1-1) ================= */
+/* Shown instead of the login form while a saved session is being validated
+   (can take ~10s when the backend is waking up) — a reload must never look
+   like a logout. Neutral, no school data: it shows before any data loads. */
+#session-splash{min-height:100vh;display:none;align-items:center;justify-content:center;background:var(--paper);padding:32px;}
+#session-splash .splash-card{text-align:center;max-width:340px;}
+#session-splash h2{margin:2px 0 6px;font-size:22px;font-weight:600;color:var(--ink);}
+#session-splash .sub{color:var(--slate-soft);font-size:13.5px;line-height:1.6;}
+#session-splash .spinner{width:34px;height:34px;border-radius:50%;border:3px solid var(--line);border-top-color:var(--gold);animation:splash-spin .9s linear infinite;margin:18px auto;}
+@keyframes splash-spin{to{transform:rotate(360deg);}}
+
 /* ================= PUBLIC ADMISSION FORM (v2.2, no login) ================= */
 #public-screen{min-height:100vh;display:flex;align-items:flex-start;justify-content:center;padding:48px 16px 64px;background:radial-gradient(700px 380px at 100% 0%, #EFE7D2 0%, transparent 60%),var(--paper);}
 .pub-card{width:100%;max-width:520px;background:var(--paper-2);border:1px solid var(--line);border-radius:16px;padding:36px 32px 30px;box-shadow:var(--shadow);}
@@ -411,6 +422,18 @@ tbody tr:hover{background:#FBF8EF;}
         <div class="login-note">Demo mode &mdash; any password works, data stays in this browser only. Not connected to your real school data. <button class="btn btn-ghost btn-sm" style="margin-top:8px;" onclick="openWipeConfirm('startEmpty')">Start empty instead (clear demo data)</button></div>
       </div>
     </div>
+  </div>
+</div>
+
+<!-- ================= SESSION RESTORE SPLASH (v2.3.1, P1-1) ================= -->
+<!-- Shown while a saved session is being validated; the login form only
+     appears if the restore actually fails. Hidden by default. -->
+<div id="session-splash" role="status" aria-live="polite">
+  <div class="splash-card">
+    <div class="seal lg" style="margin:0 auto 16px;" id="splashSeal">M</div>
+    <div class="spinner"></div>
+    <h2>Restoring your session…</h2>
+    <div class="sub">Connecting to your school — this can take a moment when the server is waking up.</div>
   </div>
 </div>
 
@@ -867,26 +890,51 @@ function setCloudTab(tab){
 function shouldDropSavedSession(e){ return !!(e && (e.status===401 || e.status===403)); }
 async function apiFetch(path, options={}){
   const base = API_BASE.replace(/\/$/, '');
-  const res = await fetch(base + path, {
-    method: options.method || 'GET',
-    headers: {
-      'Content-Type': 'application/json',
-      ...(authToken ? { 'Authorization': 'Bearer ' + authToken } : {}),
-    },
-    body: options.body ? JSON.stringify(options.body) : undefined
-  });
-  let data = {};
-  try{ data = await res.json(); }catch(e){}
-  if(!res.ok){
-    // v2.3 (P1-4): callers need to tell an expired/revoked login (401/403 —
-    // the saved session must be dropped) from a transient failure (network
-    // error, Render waking up — the saved session must be KEPT so the next
-    // reload can resume it instead of forcing a fresh login).
-    const err = new Error(data.error || ('Request failed ('+res.status+')'));
-    err.status = res.status;
-    throw err;
+  // v2.3.1 (P1-4): plain fetch() never times out — a stalled request hangs
+  // forever, and a loader that awaits it hangs with it. Callers whose panel
+  // must never hang (Trash & Activity) pass { timeoutMs }; the default (no
+  // timeout) keeps the old behaviour so slow first loads (Render waking up,
+  // ~45s) still work everywhere else.
+  let signal;
+  let timer = null;
+  if(options.timeoutMs){
+    const ctrl = new AbortController();
+    signal = ctrl.signal;
+    timer = setTimeout(()=>ctrl.abort(), options.timeoutMs);
   }
-  return data;
+  try{
+    const res = await fetch(base + path, {
+      method: options.method || 'GET',
+      headers: {
+        'Content-Type': 'application/json',
+        ...(authToken ? { 'Authorization': 'Bearer ' + authToken } : {}),
+      },
+      body: options.body ? JSON.stringify(options.body) : undefined,
+      ...(signal ? { signal } : {})
+    });
+    let data = {};
+    try{ data = await res.json(); }catch(e){}
+    if(!res.ok){
+      // v2.3 (P1-4): callers need to tell an expired/revoked login (401/403 —
+      // the saved session must be dropped) from a transient failure (network
+      // error, Render waking up — the saved session must be KEPT so the next
+      // reload can resume it instead of forcing a fresh login).
+      const err = new Error(data.error || ('Request failed ('+res.status+')'));
+      err.status = res.status;
+      throw err;
+    }
+    return data;
+  }catch(e){
+    // An aborted (timed-out) request must read as a failure, not a hang.
+    if(e && e.name === 'AbortError'){
+      const err = new Error('Request timed out — the server took too long to respond. Please try again.');
+      err.timeout = true;
+      throw err;
+    }
+    throw e;
+  }finally{
+    if(timer) clearTimeout(timer);
+  }
 }
 // Create/Update/Delete helpers — used by every module so cloud-connected schools
 // stay in sync with the real backend, while demo mode keeps working exactly as before.
@@ -1070,6 +1118,15 @@ async function loadFromAPI(){
     }
   });
 
+  // v2.3.1 (P0-B): self-heal polluted attendance rows on load — a row that
+  // picked up a foreign student key (e.g. a student moved to another class
+  // after being marked) is repaired in memory and persisted, so it cannot
+  // recur. Admin/Teacher only: a Parent's rows are reduced to their own
+  // child by the backend, and healAttendanceRows refuses Parent sessions
+  // outright so such a row can never be written back. Fire-and-forget:
+  // login is never delayed or blocked by the repair.
+  if(DB.user.role!=='Parent') healAttendanceRows(DB.attendance||[]);
+
   // School-wide settings (single record per school). Failure is tolerated:
   // the local snapshot restored below still has the last-known values.
   if(DB.user.role !== 'Parent'){
@@ -1170,6 +1227,10 @@ async function enterApp(fromCloud){
     try{ await loadFromAPI(); }
     catch(e){
       // Stay on the login screen with the error — never open an empty school.
+      // v2.3.1 (P1-1): the restore splash hid the login form, so bring it
+      // back here — otherwise a failed resume would strand the user on a
+      // blank splash with no way to log in.
+      showLoginScreen();
       const st = document.getElementById('cloudStatus');
       if(st){ st.textContent = '⚠️ ' + e.message; st.style.color = 'var(--danger)'; }
       toast('⚠️ ' + e.message);
@@ -1181,6 +1242,7 @@ async function enterApp(fromCloud){
       return false;
     }
   }
+  hideSessionSplash();
   document.getElementById('login-screen').style.display='none';
   document.getElementById('app-screen').classList.add('active');
   applyBranding();
@@ -1303,6 +1365,7 @@ async function doLogin(){
   const hadSavedData = await loadDB();
   DB.user.role = role;
   DB.user.name = role==='Admin' ? 'Admin User' : (uname.charAt(0).toUpperCase()+uname.slice(1));
+  hideSessionSplash();
   document.getElementById('login-screen').style.display='none';
   document.getElementById('app-screen').classList.add('active');
   applyBranding();
@@ -1319,7 +1382,7 @@ function doLogout(){
   cloudSettingsId = null;
   if(localFallback){ localStorage.removeItem('erp_token'); }
   document.getElementById('app-screen').classList.remove('active');
-  document.getElementById('login-screen').style.display='grid';
+  showLoginScreen(); // hides the restore splash too, if it is showing
 }
 
 /* ---------- BRANDING ---------- */
@@ -1330,7 +1393,7 @@ function applyBranding(){
   document.documentElement.style.setProperty('--gold', s.gold);
   document.documentElement.style.setProperty('--gold-2', shade(s.gold,22));
   document.title = s.schoolName+' ERP';
-  ['asideSeal','loginSeal','sbSeal'].forEach(id=>{
+  ['asideSeal','loginSeal','sbSeal','splashSeal'].forEach(id=>{
     const el = document.getElementById(id);
     if(safeImgSrc(s.logoImage)){ el.innerHTML = `<img src="${safeImgSrc(s.logoImage)}" style="width:100%;height:100%;object-fit:cover;border-radius:50%;">`; }
     else { el.textContent = s.logoLetter; }
@@ -1678,11 +1741,85 @@ const content = ()=>document.getElementById('content');
    (date, class, student). The dashboard headline is the present COUNT with
    the marked coverage stated honestly — never a % of the one class that
    happened to be marked. */
+/* ---------- ATTENDANCE ENROLLMENT GUARD (v2.3.1, P0-B) ----------
+   A Class 6 row for 2026-12-09 reached the live database holding TWO 'P'
+   records — Ahmed Raza (Class 6-A, correct) AND Hassan Ali (Class 8-B).
+   The dashboard counted the stored records (2 present); the Attendance
+   page filtered by class, so it showed only Ahmed (1). Two defects made
+   this possible and self-perpetuating:
+   (a) RENDER.attendance() merged EVERY key of the stored row into attState
+       with no enrolment check, and saveAttendance() saved attState back
+       verbatim — so once a foreign key existed, every later save of that
+       class re-saved it forever.
+   (b) Nothing ever removes a stale key when a student leaves a class:
+       saveStudent()'s edit path and promoteClass() change a student's cls
+       and never touch DB.attendance, so a student marked in Class 6 and
+       later moved to Class 8 leaves an orphaned key in Class 6's row.
+       (That is the only in-app path that can create the mismatch; a
+       direct API write could do it too. Which one happened live cannot be
+       proven from code — the live row has since been cleaned.)
+   Fix: every attendance read counts ONLY students enrolled in that row's
+   class (student exists AND s.cls === row.cls), every save keeps only
+   those keys, and dirty rows self-heal on load. "Enrolled" deliberately
+   ignores status: a student marked present and then made Inactive the
+   same day keeps that day's mark (history is not rewritten); the mark
+   LIST only offers Active students for new marks. */
+const ATTENDANCE_STATUSES = ['P','A','L'];
+function studentEnrolledInClass(studentId, cls){
+  if(studentId===undefined || studentId===null || studentId==='') return false;
+  const st = (DB.students||[]).find(s=>String(s.id)===String(studentId));
+  return !!st && String(st.cls)===String(cls);
+}
+// Keep only records for students enrolled in `cls` with a valid status.
+// Returns { cleaned, dropped } — `dropped` counts the keys removed.
+function cleanAttendanceRecords(cls, records){
+  const cleaned = {};
+  let dropped = 0;
+  Object.keys(records||{}).forEach(sid=>{
+    const v = records[sid];
+    if(!ATTENDANCE_STATUSES.includes(v)){ dropped++; return; }
+    if(!studentEnrolledInClass(sid, cls)){ dropped++; return; }
+    cleaned[sid] = v;
+  });
+  return { cleaned, dropped };
+}
+function cleanAttendanceRow(row){
+  if(!row || !row.records || typeof row.records!=='object') return { cleaned:{}, dropped:0, changed:false };
+  const r = cleanAttendanceRecords(row.cls, row.records);
+  return { cleaned:r.cleaned, dropped:r.dropped, changed:r.dropped>0 };
+}
+// Self-heal: drop foreign keys from stored rows in memory, then persist the
+// cleaned row (cloud: PUT the cleaned records; demo: saveDB). Best-effort
+// and silent — a failed persist never blocks the UI, and the in-memory row
+// stays healed so every count on this page is already correct. Never runs
+// for a Parent session: the backend reduces a Parent's rows to their own
+// child only, and writing such a row back would wipe the classmates' marks.
+async function healAttendanceRows(rows){
+  try{
+    if(DB.user && DB.user.role==='Parent') return 0;
+    let healed = 0;
+    for(const row of (rows||[])){
+      if(!row || !row.records) continue;
+      const c = cleanAttendanceRow(row);
+      if(!c.changed) continue;
+      row.records = c.cleaned; // in-memory repair first — counts read this
+      healed++;
+      if(cloudMode && row.id){
+        try{ await apiFetch('/attendance/'+row.id, { method:'PUT', body:{ records: c.cleaned } }); }
+        catch(e){ /* persist failed — memory stays healed; next load retries */ }
+      }
+    }
+    if(healed && !cloudMode) saveDB();
+    return healed;
+  }catch(e){ return 0; }
+}
 function dedupeAttendanceStatuses(records){
   const map = {};
   (records||[]).forEach(a=>{
-    const recs = a.records||{};
-    Object.keys(recs).forEach(sid=>{ map[a.date+'|'+a.cls+'|'+sid] = recs[sid]; });
+    // v2.3.1 (P0-B): never trust raw stored records — a foreign key in the
+    // row (e.g. a Class 8 student in a Class 6 row) counts for nobody.
+    const clean = cleanAttendanceRecords(a.cls, a.records||{}).cleaned;
+    Object.keys(clean).forEach(sid=>{ map[a.date+'|'+a.cls+'|'+sid] = clean[sid]; });
   });
   return map;
 }
@@ -1691,7 +1828,9 @@ function todayAttendanceSummary(){
   const map = dedupeAttendanceStatuses((DB.attendance||[]).filter(a=>a.date===todayKey));
   let present=0, absent=0, leave=0;
   Object.values(map).forEach(v=>{ if(v==='P') present++; else if(v==='A') absent++; else if(v==='L') leave++; });
-  const markedClasses = [...new Set((DB.attendance||[]).filter(a=>a.date===todayKey).map(a=>a.cls))].length;
+  // v2.3.1 (P0-B): a class counts as marked only when it has at least one
+  // VALID (enrolled) record — a row holding only foreign keys marks nothing.
+  const markedClasses = [...new Set(Object.keys(map).map(k=>k.split('|')[1]))].length;
   const totalClasses = DB.classes.filter(c=>DB.students.some(s=>s.cls===c && s.status==='Active')).length;
   return { date: todayKey, present, absent, leave, marked: present+absent+leave, markedClasses, totalClasses, hasMarks: (present+absent+leave)>0 };
 }
@@ -2544,7 +2683,8 @@ RENDER.admissions = function(){
           <div class="kcard">
             <b>${escapeHtml(a.name)}</b>
             <span>Class ${escapeHtml(a.cls)} · ${escapeHtml(a.phone)}</span>
-            <div style="margin-top:8px;display:flex;gap:6px;">
+            <div style="margin-top:8px;display:flex;gap:6px;flex-wrap:wrap;">
+              <button class="btn btn-ghost btn-sm" onclick="openEditAdmission('${a.id}')" style="padding:3px 8px;font-size:10.5px;">Edit</button>
               ${stages.filter(s=>s!==a.stage).map(s=>`<button class="btn btn-ghost btn-sm" onclick="moveAdmission('${a.id}','${s}')" style="padding:3px 8px;font-size:10.5px;">${s}</button>`).join('')}
             </div>
           </div>
@@ -2566,23 +2706,39 @@ async function moveAdmission(id,stage){
   toast('Moved to '+stage);
   RENDER.admissions(); if(!cloudMode) saveDB();
 }
-function openAddAdmission(){
+function openAddAdmission(id){
+  // v2.3.1: the same form edits an existing inquiry — prefilled like the
+  // student/staff forms. The pipeline stage is never edited here; it moves
+  // only through the stage buttons (moveAdmission).
+  const a = id ? DB.admissions.find(x=>String(x.id)===String(id)) : null;
   openModal(`
-    <div class="modal-head"><h3>New Admission Inquiry</h3><button class="close-x" onclick="closeModal()">✕</button></div>
+    <div class="modal-head"><h3>${a?'Edit Inquiry':'New Admission Inquiry'}</h3><button class="close-x" onclick="closeModal()">✕</button></div>
     <div class="modal-body">
-      <div class="field"><label>Student Name</label><input id="naName"></div>
+      <input type="hidden" id="naEditId" value="${a?escapeHtml(a.id):''}">
+      <div class="field"><label>Student Name</label><input id="naName" value="${a?escapeHtml(a.name):''}"></div>
       <div class="grid g2">
-        <div class="field"><label>Applying for Class</label><input id="naClass" placeholder="e.g. 6"></div>
-        <div class="field"><label>Contact Number</label><input id="naPhone"></div>
+        <div class="field"><label>Applying for Class</label><input id="naClass" placeholder="e.g. 6" value="${a?escapeHtml(a.cls||''):''}"></div>
+        <div class="field"><label>Contact Number</label><input id="naPhone" value="${a?escapeHtml(a.phone||''):''}"></div>
       </div>
     </div>
-    <div class="modal-foot"><button class="btn btn-ghost" onclick="closeModal()">Cancel</button><button class="btn btn-primary" style="width:auto;" onclick="saveAdmission()">Add to Pipeline</button></div>
+    <div class="modal-foot"><button class="btn btn-ghost" onclick="closeModal()">Cancel</button><button class="btn btn-primary" style="width:auto;" onclick="saveAdmission()">${a?'Save Changes':'Add to Pipeline'}</button></div>
   `);
 }
+function openEditAdmission(id){ openAddAdmission(id); }
 async function saveAdmission(){
+  const editId = document.getElementById('naEditId').value;
   const name = document.getElementById('naName').value.trim();
   if(!name){toast('Enter a name');return;}
-  const row = await apiCreate('admissions', {name,cls:document.getElementById('naClass').value||'-',phone:document.getElementById('naPhone').value||'-',stage:'Inquiry'});
+  const payload = {name, cls:document.getElementById('naClass').value||'-', phone:document.getElementById('naPhone').value||'-'};
+  if(editId){
+    const ok = await apiUpdate('admissions', editId, payload);
+    if(!ok) return;
+    const a = DB.admissions.find(x=>String(x.id)===String(editId));
+    if(a) Object.assign(a, payload);
+    closeModal(); RENDER.admissions(); if(!cloudMode) saveDB(); toast('Inquiry updated ✓');
+    return;
+  }
+  const row = await apiCreate('admissions', {...payload, stage:'Inquiry'});
   if(!row) return;
   DB.admissions.push(row);
   closeModal(); RENDER.admissions(); if(!cloudMode) saveDB(); toast('Inquiry added ✓');
@@ -2594,11 +2750,22 @@ let attTab = 'mark';
 RENDER.attendance = function(){
   if(DB.user.role === 'Parent'){ renderParentAttendance(); return; }
   if(!attDate) attDate = todayLocalISO(); // v2.3 (P1-1): local day, so marking and the dashboard agree on what "today" is
-  const roster = DB.students.filter(s=>s.cls===editingAttClass);
+  const roster = DB.students.filter(s=>s.cls===editingAttClass && s.status==='Active');
   // v2.3 (P1-1): merge ALL records for this date+class (last wins per
   // student) — duplicate rows exist in the wild from double-taps on Save.
+  // v2.3.1 (P0-B): merge ONLY records for students enrolled in this class —
+  // a foreign key in the stored row (e.g. a Class 8 student in a Class 6
+  // row) must never enter attState, or the next Save would re-save it.
+  // A mark already stored for an Inactive-but-enrolled student is kept in
+  // attState (history is not rewritten); the list below only offers Active
+  // students for new marks.
   attState = {};
-  (DB.attendance||[]).filter(a=>a.date===attDate && a.cls===editingAttClass).forEach(a=>{ if(a.records) Object.assign(attState, a.records); });
+  const attRowsForDay = (DB.attendance||[]).filter(a=>a.date===attDate && a.cls===editingAttClass);
+  attRowsForDay.forEach(a=>{ if(a.records) Object.assign(attState, cleanAttendanceRecords(a.cls, a.records).cleaned); });
+  // v2.3.1 (P0-B): self-heal — repair the stored row on first load, so the
+  // already-polluted live row fixes itself (fire-and-forget; attState above
+  // is already clean, so the page is correct even before the PUT lands).
+  healAttendanceRows(attRowsForDay);
   roster.forEach(s=>{ if(!attState[s.id]) attState[s.id]='P'; });
   if(attTab==='register'){ renderAttendanceRegister(); return; }
   if(attTab==='unmarked'){ renderUnmarkedView(); return; }
@@ -2664,6 +2831,10 @@ function renderParentAttendance(){
   `;
 }
 function setAtt(id,val){
+  // v2.3.1 (P0-B): never accept a mark for a student outside the class
+  // being marked — the buttons only ever offer roster students, but a
+  // stale or crafted call must not be able to inject a foreign key.
+  if(!studentEnrolledInClass(id, editingAttClass)) return;
   attState[id]=val;
   // Update just this row's buttons in place so a 40-student list never loses its scroll position.
   const btns = document.querySelectorAll(`.att-opt[onclick="setAtt('${id}','P')"], .att-opt[onclick="setAtt('${id}','A')"], .att-opt[onclick="setAtt('${id}','L')"]`);
@@ -2679,7 +2850,10 @@ function renderAttendanceRegister(){
   const roster = DB.students.filter(s=>s.cls===editingAttClass);
   const monthRecs = (DB.attendance||[]).filter(a=>a.cls===editingAttClass && a.date.startsWith(attDate.slice(0,7)));
   const dayMap = {};
-  monthRecs.forEach(a=>{ dayMap[a.date] = a.records||{}; });
+  // v2.3.1 (P0-B): register cells are keyed per roster student, so a foreign
+  // key was already invisible here — clean anyway so no count ever trusts
+  // a raw stored row. Last row still wins for a duplicated date.
+  monthRecs.forEach(a=>{ dayMap[a.date] = cleanAttendanceRecords(a.cls, a.records||{}).cleaned; });
   content().innerHTML = `
   <div class="section-title">Monthly Register — Class ${escapeHtml(editingAttClass)}</div>
   <div class="section-sub">${new Date(y, m-1, 1).toLocaleDateString('en-GB',{month:'long',year:'numeric'})} · P = Present, A = Absent, L = Leave. Click "Mark" to correct any day.</div>
@@ -2742,6 +2916,12 @@ async function saveAttendance(){
   try{
   const dateKey = attDate || todayLocalISO();
   DB.attendance = DB.attendance || [];
+  // v2.3.1 (P0-B): a save can only ever record students enrolled in the
+  // class being marked. attState is built clean by RENDER.attendance, but
+  // sanitise again here — a stale key, a foreign setAtt, or a re-save of a
+  // polluted row must never reach the server. Marks already stored for
+  // Inactive-but-enrolled students survive (see cleanAttendanceRecords).
+  attState = cleanAttendanceRecords(editingAttClass, attState).cleaned;
   const existing = DB.attendance.find(a=>a.date===dateKey && a.cls===editingAttClass);
   if(existing){
     const ok = await apiUpdate('attendance', existing.id, {records:{...attState}});
@@ -2759,6 +2939,19 @@ async function saveAttendance(){
 
 /* ---------------- EXAMS ---------------- */
 let rcState = null;
+// Blank-slate builder subjects: the five default subjects with NO marks
+// entered (obtained null renders as "—", never 0/F). One shared factory so
+// rcInit() and loadSavedMarks() always start a mark-less student/exam from
+// the exact same blank — never from a previous student's subjects.
+function defaultRcSubjects(){
+  return [
+    {name:'English', total:100, obtained:null},
+    {name:'Mathematics', total:100, obtained:null},
+    {name:'Science', total:100, obtained:null},
+    {name:'Urdu', total:100, obtained:null},
+    {name:'Islamiat', total:50, obtained:null}
+  ];
+}
 function rcInit(){
   if(rcState) return;
   // A Parent's builder is locked to their own linked child from the start —
@@ -2768,13 +2961,7 @@ function rcInit(){
     studentId: parentChildId || (DB.students[0] ? DB.students[0].id : null),
     examId: null,
     examName: 'Mid-Term Exam 2026',
-    subjects: [
-      {name:'English', total:100, obtained:null},
-      {name:'Mathematics', total:100, obtained:null},
-      {name:'Science', total:100, obtained:null},
-      {name:'Urdu', total:100, obtained:null},
-      {name:'Islamiat', total:50, obtained:null}
-    ]
+    subjects: defaultRcSubjects()
   };
   // v2.1.2: load this student's saved marks right away. Without this the
   // builder showed the blank-slate defaults (English 85, total 379) even
@@ -2995,7 +3182,18 @@ function loadSavedMarks(){
   if(!rcState.studentId) return;
   const saved = (DB.results||[]).filter(r=>String(r.studentId)===String(rcState.studentId) && (String(r.examId)===String(rcExamKey()) || r.examName===rcState.examName));
   if(saved.length){
-    rcState.subjects = saved.map(r=>({name:r.subject, total:Number(r.total)||0, obtained:Number(r.obtained)||0}));
+    // A stored row with no usable obtained value (null/blank/junk) means
+    // "no marks entered" — it renders as "—", never as a 0/F. A genuinely
+    // stored 0 stays 0 and still grades F.
+    rcState.subjects = saved.map(r=>({name:r.subject, total:Number(r.total)||0, obtained:(r.obtained===null||r.obtained===undefined||r.obtained===''||!Number.isFinite(Number(r.obtained)))?null:Number(r.obtained)}));
+  } else {
+    // v2.3.1 (P0-A): NO saved marks for this student+exam — reset to a
+    // blank slate. The old code left rcState.subjects untouched here, so
+    // switching students (or exams) kept the PREVIOUS student's marks in
+    // the builder, the stat cards and the printable letterhead/PDF, under
+    // the new student's name — while the note correctly said "No saved
+    // marks for this student in this exam yet".
+    rcState.subjects = defaultRcSubjects();
   }
 }
 function buildForExam(examId){
@@ -3386,10 +3584,10 @@ RENDER.timetable = function(forceReload){
   <div class="toolbar">
     ${lockedClass
       ? `<span class="badge neutral">Class ${currentTtClass} only</span>`
-      : `<div class="field"><select onchange="currentTtClass=this.value;RENDER.timetable();">${DB.classes.map(c=>`<option ${c===currentTtClass?'selected':''}>${escapeHtml(c)}</option>`).join('')}</select></div>`}
+      : `<div class="field"><select id="ttClassSelect" onchange="currentTtClass=this.value;RENDER.timetable();">${DB.classes.map(c=>`<option ${c===currentTtClass?'selected':''}>${escapeHtml(c)}</option>`).join('')}</select></div>`}
     <div class="spacer"></div>
-    ${canEdit ? `<button class="btn btn-ghost btn-sm" onclick="addTtRow()">${icon('plus')} Add Period</button>` : ''}
-    ${canEdit ? `<button class="btn btn-gold btn-sm" onclick="saveTimetable()">${icon('edit')} Save Changes</button>` : ''}
+    ${canEdit ? `<button class="btn btn-ghost btn-sm" id="ttAddBtn" onclick="addTtRow()">${icon('plus')} Add Period</button>` : ''}
+    ${canEdit ? `<button class="btn btn-gold btn-sm" id="ttSaveBtn" onclick="saveTimetable()">${icon('edit')} Save Changes</button>` : ''}
   </div>
   ${workingTtGrid.length ? `
   <div class="table-wrap" style="padding:14px;">
@@ -3424,6 +3622,7 @@ function refreshTtGrid(){
   else RENDER.timetable();
 }
 function openEditTtCell(ri,ci){
+  if(ttSaving){ toast('Timetable is saving — please wait a moment before editing.'); return; }
   const cell = workingTtGrid[ri].cells[ci];
   openModal(`
     <div class="modal-head"><h3>Edit Period — ${escapeHtml(workingTtGrid[ri].time)}, ${escapeHtml(DB.ttDays[ci])}</h3><button class="close-x" onclick="closeModal()" aria-label="Close">✕</button></div>
@@ -3445,6 +3644,7 @@ function applyTtCellEdit(ri,ci){
   toast('Cell updated — click "Save Changes" to make it permanent');
 }
 function openEditTtTime(ri){
+  if(ttSaving){ toast('Timetable is saving — please wait a moment before editing.'); return; }
   const row = workingTtGrid[ri];
   openModal(`
     <div class="modal-head"><h3>Edit Period Time</h3><button class="close-x" onclick="closeModal()">✕</button></div>
@@ -3468,6 +3668,7 @@ function applyTtTimeEdit(ri){
   toast('Time updated — click "Save Changes" to make it permanent');
 }
 function deleteTtRow(ri){
+  if(ttSaving){ toast('Timetable is saving — please wait a moment before editing.'); return; }
   if(!confirm('Remove this period from the timetable?')) return;
   workingTtGrid.splice(ri,1);
   closeModal();
@@ -3475,6 +3676,7 @@ function deleteTtRow(ri){
   toast('Period removed — click "Save Changes" to make it permanent');
 }
 function addTtRow(){
+  if(ttSaving){ toast('Timetable is saving — please wait a moment before editing.'); return; }
   workingTtGrid.push({ time:'New Period', cells: DB.ttDays.map(()=>({subject:'Break',room:'',teacher:''})) });
   refreshTtGrid();
   toast('New period added at the bottom — click its time to set it, then Save Changes');
@@ -3499,46 +3701,89 @@ function timetableConflicts(){
   return problems;
 }
 async function saveTimetable(){
+  // v2.3.1 (P1-3): refuse a second save while one is in flight — the first
+  // click already owns the write. The old code left the button live during
+  // the async write, so a double-click fired two creates (two timetable
+  // rows for one class) and a reload before the toast lost the period.
+  if(ttSaving){ toast('Timetable is already saving — please wait…'); return; }
   const conflicts = timetableConflicts();
   if(conflicts.length && !confirm('Possible timetable clash:\n\n'+conflicts.join('\n')+'\n\nSave anyway?')) return;
-  // An empty grid is not a timetable. With no saved record there is nothing
-  // to save — say so instead of toasting success for an empty save (v2.3:
-  // that false success is exactly what the old code did). With a saved
-  // record, an emptied grid means "clear it": delete the record so the empty
-  // state is literally true, instead of a saved-but-empty row that still
-  // renders as "No timetable saved yet".
-  if(!workingTtGrid.length){
-    if(!workingTtRecordId){ toast('Add at least one period before saving'); return; }
-    const removed = await apiRemove('timetables', workingTtRecordId);
-    if(!removed) return; // apiRemove already toasted the failure
-    DB.timetables = DB.timetables.filter(t=>String(t.id)!==String(workingTtRecordId));
-    workingTtRecordId = null;
-    if(!cloudMode) saveDB();
-    RENDER.timetable(true);
-    toast('Timetable cleared for Class '+currentTtClass);
-    return;
-  }
-  // Only toast success after the write is confirmed. apiCreate/apiUpdate
-  // already toast (and return null/false) on failure — never claim a save
-  // that did not happen.
-  let ok = false;
-  if(workingTtRecordId){
-    ok = await apiUpdate('timetables', workingTtRecordId, { cls: currentTtClass, grid: workingTtGrid });
-    if(ok){
-      const rec = DB.timetables.find(t=>String(t.id)===String(workingTtRecordId));
-      if(rec) rec.grid = JSON.parse(JSON.stringify(workingTtGrid));
+  // Snapshot what is being saved NOW: the class switch and the grid are
+  // live objects and the write is async — reading them after the await
+  // would save whatever the user changed mid-save (or the wrong class).
+  const saveClass = currentTtClass;
+  const gridToSave = JSON.parse(JSON.stringify(workingTtGrid));
+  const recordId = workingTtRecordId;
+  ttSaving = true;
+  setTtSaveBusy(true);
+  try{
+    // An empty grid is not a timetable. With no saved record there is nothing
+    // to save — say so instead of toasting success for an empty save (v2.3:
+    // that false success is exactly what the old code did). With a saved
+    // record, an emptied grid means "clear it": delete the record so the empty
+    // state is literally true, instead of a saved-but-empty row that still
+    // renders as "No timetable saved yet".
+    if(!gridToSave.length){
+      if(!recordId){ toast('Add at least one period before saving'); return; }
+      const removed = await apiRemove('timetables', recordId);
+      if(!removed) return; // apiRemove already toasted the failure
+      DB.timetables = DB.timetables.filter(t=>String(t.id)!==String(recordId));
+      workingTtRecordId = null;
+      if(!cloudMode) saveDB();
+      RENDER.timetable(true);
+      toast('Timetable cleared for Class '+saveClass);
+      return;
     }
-  } else {
-    const row = await apiCreate('timetables', { cls: currentTtClass, grid: workingTtGrid });
-    if(row){ DB.timetables.push(row); workingTtRecordId = row.id; ok = true; }
+    // Only toast success after the write is confirmed. apiCreate/apiUpdate
+    // already toast (and return null/false) on failure — never claim a save
+    // that did not happen.
+    let ok = false;
+    if(recordId){
+      ok = await apiUpdate('timetables', recordId, { cls: saveClass, grid: gridToSave });
+      if(ok){
+        const rec = DB.timetables.find(t=>String(t.id)===String(recordId));
+        if(rec) rec.grid = JSON.parse(JSON.stringify(gridToSave));
+      }
+    } else {
+      const row = await apiCreate('timetables', { cls: saveClass, grid: gridToSave });
+      if(row){ DB.timetables.push(row); workingTtRecordId = row.id; ok = true; }
+    }
+    if(!ok) return;
+    if(!cloudMode) saveDB();
+    // Re-render from the saved record, so the page shows the saved truth —
+    // not just the in-memory grid — and a reload shows the same periods.
+    RENDER.timetable(true);
+    toast('Timetable saved for Class '+saveClass+' ✓');
+  } finally {
+    // Always released — including the early returns above — so a failed or
+    // refused save can never wedge the button disabled.
+    ttSaving = false;
+    setTtSaveBusy(false);
   }
-  if(!ok) return;
-  if(!cloudMode) saveDB();
-  // Re-render from the saved record, so the page shows the saved truth —
-  // not just the in-memory grid — and a reload shows the same periods.
-  RENDER.timetable(true);
-  toast('Timetable saved for Class '+currentTtClass+' ✓');
 }
+
+// v2.3.1 (P1-3): busy state for the timetable save. While a write is in
+// flight the Save button, Add Period and the class switch are disabled
+// (edits are refused by the ttSaving guards in addTtRow/openEditTtCell/
+// openEditTtTime/deleteTtRow), and leaving the page warns instead of
+// silently cancelling the write — the grid lives only in memory until the
+// server confirms it.
+let ttSaving = false;
+function setTtSaveBusy(busy){
+  const saveBtn = document.getElementById('ttSaveBtn');
+  if(saveBtn){ saveBtn.disabled = busy; saveBtn.innerHTML = busy ? 'Saving…' : (icon('edit')+' Save Changes'); }
+  const addBtn = document.getElementById('ttAddBtn');
+  if(addBtn) addBtn.disabled = busy;
+  const clsSel = document.getElementById('ttClassSelect');
+  if(clsSel) clsSel.disabled = busy;
+}
+function ttBeforeUnload(e){
+  if(!ttSaving) return;
+  e.preventDefault();
+  e.returnValue = '';
+  return '';
+}
+window.addEventListener('beforeunload', ttBeforeUnload);
 
 /* ---------------- FEES ---------------- */
 let feeStatusFilter = 'all';
@@ -3726,7 +3971,7 @@ RENDER.fees = function(){
         <td>${escapeHtml(e.title)}</td><td><span class="badge neutral">${escapeHtml(e.category)}</span></td>
         <td class="tabular" style="color:var(--danger);font-weight:700;">${fmt(e.amount)}</td>
         <td class="tabular">${friendlyDate(e.date)}</td>
-        <td><button class="icon-btn" onclick="deleteExpense('${e.id}')">${icon('trash')}</button></td>
+        <td style="white-space:nowrap;"><button class="icon-btn" aria-label="Edit expense" onclick="openEditExpense('${e.id}')">${icon('edit')}</button> <button class="icon-btn" aria-label="Delete expense" onclick="deleteExpense('${e.id}')">${icon('trash')}</button></td>
       </tr>`).join('') || `<tr><td colspan="5" style="text-align:center;padding:24px;color:var(--slate-soft);">No expenses recorded yet.</td></tr>`}
     </tbody>
   </table></div>
@@ -3931,24 +4176,41 @@ function copyAllReminders(){
   } else { toast('⚠️ Clipboard not available in this browser.'); }
 }
 
-function openAddExpense(){
+function openAddExpense(id){
+  // v2.3.1: the same form edits an existing expense — prefilled like the
+  // student/staff forms. The date is shown so a wrongly dated expense can
+  // be corrected; a new expense defaults to today.
+  const e = id ? DB.expenses.find(x=>String(x.id)===String(id)) : null;
   openModal(`
-    <div class="modal-head"><h3>Add Expense</h3><button class="close-x" onclick="closeModal()">✕</button></div>
+    <div class="modal-head"><h3>${e?'Edit Expense':'Add Expense'}</h3><button class="close-x" onclick="closeModal()">✕</button></div>
     <div class="modal-body">
-      <div class="field"><label>Title</label><input id="expTitle" placeholder="e.g. Gas Bill — July"></div>
+      <input type="hidden" id="expEditId" value="${e?escapeHtml(e.id):''}">
+      <div class="field"><label>Title</label><input id="expTitle" placeholder="e.g. Gas Bill — July" value="${e?escapeHtml(e.title):''}"></div>
       <div class="grid g2">
-        <div class="field"><label>Category</label><select id="expCat"><option>Utilities</option><option>Payroll</option><option>Supplies</option><option>Maintenance</option><option>Transport</option><option>Other</option></select></div>
-        <div class="field"><label>Amount (PKR)</label><input type="text" inputmode="decimal" id="expAmount" placeholder="15000"></div>
+        <div class="field"><label>Category</label><select id="expCat">${['Utilities','Payroll','Supplies','Maintenance','Transport','Other'].map(c=>`<option ${e&&e.category===c?'selected':''}>${c}</option>`).join('')}</select></div>
+        <div class="field"><label>Amount (PKR)</label><input type="text" inputmode="decimal" id="expAmount" placeholder="15000" value="${e?(e.amount??''):''}"></div>
       </div>
+      <div class="field"><label>Date</label><input type="date" id="expDate" value="${e?escapeHtml(e.date||''):todayLocalISO()}"></div>
     </div>
-    <div class="modal-foot"><button class="btn btn-ghost" onclick="closeModal()">Cancel</button><button class="btn btn-primary" style="width:auto;" onclick="saveExpense()">Save Expense</button></div>
+    <div class="modal-foot"><button class="btn btn-ghost" onclick="closeModal()">Cancel</button><button class="btn btn-primary" style="width:auto;" onclick="saveExpense()">${e?'Save Changes':'Save Expense'}</button></div>
   `);
 }
+function openEditExpense(id){ openAddExpense(id); }
 async function saveExpense(){
+  const editId = document.getElementById('expEditId').value;
   const title = document.getElementById('expTitle').value.trim();
   const amt = readNum('expAmount', 0);
   if(!title || !Number.isFinite(amt) || amt<=0){toast('Enter a title and valid amount');return;}
-  const row = await apiCreate('expenses', {title,category:document.getElementById('expCat').value,amount:amt,date:new Date().toISOString().slice(0,10)});
+  const payload = {title, category:document.getElementById('expCat').value, amount:amt, date:document.getElementById('expDate').value||todayLocalISO()};
+  if(editId){
+    const ok = await apiUpdate('expenses', editId, payload);
+    if(!ok) return;
+    const e = DB.expenses.find(x=>String(x.id)===String(editId));
+    if(e) Object.assign(e, payload);
+    closeModal(); RENDER.fees(); if(!cloudMode) saveDB(); toast('Expense updated ✓');
+    return;
+  }
+  const row = await apiCreate('expenses', payload);
   if(!row) return;
   DB.expenses.push(row);
   closeModal(); RENDER.fees(); if(!cloudMode) saveDB(); toast('Expense recorded ✓');
@@ -4011,7 +4273,11 @@ async function deleteRegistration(id){ if(!confirm('Delete this registration fee
    this month's bill covers is moved onto the itemised bill instead of
    being counted twice; studentDues() stays exactly the same total. */
 let billGenRunning = false;
-function billableStudentsFor(monthLabel){
+// The students who COULD be billed for a month: Active, fee-paying, joined
+// on/before that month. billableStudentsFor() is this set minus those who
+// already have a fee record for the month (v2.3.1, P1-2 — one source of
+// truth for both the billing itself and the honest toast counts).
+function billableUniverseFor(monthLabel){
   const target = monthIndexOfLabel(monthLabel);
   if(!target) return [];
   const targetKey = target.y*12 + target.mi;
@@ -4022,9 +4288,37 @@ function billableStudentsFor(monthLabel){
       const j = monthIndexOfLabel(monthLabelOf(s.joinDate));
       if(j && (j.y*12 + j.mi) > targetKey) return false; // joined after this month
     }
-    if((DB.fees||[]).some(f=>String(f.studentId)===String(s.id) && f.month===monthLabel)) return false;
     return true;
   });
+}
+function billableStudentsFor(monthLabel){
+  return billableUniverseFor(monthLabel).filter(s=>
+    !(DB.fees||[]).some(f=>String(f.studentId)===String(s.id) && f.month===monthLabel));
+}
+// Counts for honest toasts: how many were billed already vs still billable.
+function billCountsFor(monthLabel){
+  const universe = billableUniverseFor(monthLabel);
+  const alreadyBilled = universe.filter(s=>(DB.fees||[]).some(f=>String(f.studentId)===String(s.id) && f.month===monthLabel)).length;
+  return { eligible: universe.length, alreadyBilled, billable: universe.length - alreadyBilled };
+}
+// v2.3.1 (P1-2): one honest wording for every bill-generation path. The
+// old toasts only ever mentioned one half of the outcome — "5 bills
+// generated" when 5 more already existed, or "All active students already
+// have a bill" when the bills had just been created by the auto-fallback
+// moments earlier (or when there was nobody to bill at all). Every toast
+// now states both numbers, so it can never contradict the Fees page.
+function billGenToastText(created, skipped, failed, monthLabel){
+  if(!created && !skipped){
+    if(failed) return '⚠️ Bill generation failed for '+monthLabel+' — check your connection and try again';
+    return 'No active fee-paying students to bill for '+monthLabel+'.';
+  }
+  const bits = [];
+  if(created) bits.push(created+' bill'+(created===1?'':'s')+' created');
+  if(skipped) bits.push(skipped+' already had a bill');
+  let text = bits.join(', ') + ' for ' + monthLabel;
+  if(failed) text += ' ('+failed+' failed — check your connection and try again)';
+  else text += ' ✓';
+  return text;
 }
 async function generateFeeBills(monthLabel, opts){
   opts = opts || {};
@@ -4035,8 +4329,7 @@ async function generateFeeBills(monthLabel, opts){
   let created = 0, failed = 0;
   try{
     const todo = billableStudentsFor(monthLabel);
-    const skipped = DB.students.filter(s=>s.status==='Active' && studentMonthlyFee(s)>0
-      && (DB.fees||[]).some(f=>String(f.studentId)===String(s.id) && f.month===monthLabel)).length;
+    const skipped = billCountsFor(monthLabel).alreadyBilled;
     for(const s of todo){
       const billed = studentMonthlyFee(s);
       const payload = { studentId: s.id, month: monthLabel, amount: billed, paid: 0,
@@ -4056,9 +4349,7 @@ async function generateFeeBills(monthLabel, opts){
       created++;
     }
     if(!opts.quiet){
-      if(created) toast(created+' bill'+(created===1?'':'s')+' generated for '+monthLabel+' ✓'+(failed?' ('+failed+' failed — check your connection and try again)':''));
-      else if(failed) toast('⚠️ Bill generation failed — check your connection and try again');
-      else toast('All active students already have a bill for '+monthLabel);
+      toast(billGenToastText(created, skipped, failed, monthLabel));
     }
     if(created) saveDB();
     return { created, skipped, failed };
@@ -4067,11 +4358,18 @@ async function generateFeeBills(monthLabel, opts){
 async function onGenerateBills(){
   const sel = document.getElementById('genBillMonth');
   const monthLabel = sel ? sel.value : new Date().toLocaleDateString('en-GB',{month:'long',year:'numeric'});
+  // v2.3.1 (P1-2): if the auto-fallback already billed everyone (or a
+  // generation is still running), say so with the real counts instead of
+  // the old blanket "already have a bill" — which also fired when there was
+  // nobody to bill at all.
+  if(billGenRunning){ toast('Bills are already being generated for '+monthLabel+' — please wait a moment.'); return; }
+  const counts = billCountsFor(monthLabel);
+  if(!counts.billable){ toast(billGenToastText(0, counts.alreadyBilled, 0, monthLabel)); return; }
   const todo = billableStudentsFor(monthLabel);
-  if(!todo.length){ toast('All active students already have a bill for '+monthLabel); return; }
   const total = todo.reduce((a,s)=>a+studentMonthlyFee(s),0);
   if(!confirm('Generate '+monthLabel+' bills for '+todo.length+' student'+(todo.length===1?'':'s')+' ('+fmt(total)+' total)?\n\nStudents who already have a '+monthLabel+' fee record are skipped — no existing record is changed.')) return;
-  await generateFeeBills(monthLabel);
+  const res = await generateFeeBills(monthLabel);
+  if(res && res.busy) toast('Bills are already being generated for '+monthLabel+' — please wait a moment.');
   RENDER.fees();
 }
 async function maybeAutoGenerateBills(){
@@ -4082,7 +4380,9 @@ async function maybeAutoGenerateBills(){
   if(!billableStudentsFor(monthLabel).length) return;
   const res = await generateFeeBills(monthLabel, { quiet:true });
   if(res.created){
-    toast(res.created+' missing bill'+(res.created===1?'':'s')+' generated for '+monthLabel+' — unpaid students now show as due ✓');
+    // v2.3.1 (P1-2): same honest counts as the explicit button — the old
+    // "missing bills generated" line hid how many already had one.
+    toast(billGenToastText(res.created, res.skipped, res.failed, monthLabel));
     RENDER.fees();
   }
 }
@@ -4110,13 +4410,18 @@ function openCollectFee(){
       </div>
       <div class="grid g2">
         <div class="field"><label>Fee Month</label><select id="cfMonth" onchange="cfPrefillAmount(document.getElementById('cfStudent').value)">${monthOptions.map((m)=>`<option value="${m}" ${m===currentMonthLabel?'selected':''}>${m}</option>`).join('')}</select></div>
-        <div class="field"><label>Amount (PKR)</label><input type="text" inputmode="decimal" id="cfAmount" placeholder="6000" value="${escapeHtml(first&&first.monthlyFee?first.monthlyFee:'')}"></div>
+        <div class="field"><label>Amount (PKR)</label><input type="text" inputmode="decimal" id="cfAmount" placeholder="6000" value=""></div>
       </div>
       <div class="field"><label>Method</label><select id="cfMethod"><option>Cash</option><option>Bank</option><option>JazzCash</option><option>EasyPaisa</option></select></div>
       <div style="font-size:11.5px;color:var(--slate-soft);">Amount auto-fills from the student's assigned monthly fee. Due date is set to the 1st of the selected month.</div>
     </div>
     <div class="modal-foot"><button class="btn btn-ghost" onclick="closeModal()">Cancel</button><button class="btn btn-primary" style="width:auto;" onclick="saveFee()">Record Payment</button></div>
   `);
+  // v2.3.1: fill the amount exactly the way a student/month change does
+  // (remaining bill balance, else monthly fee net of concession). The old
+  // open value used the raw monthly fee, so it disagreed with
+  // cfPrefillAmount whenever a concession or an unpaid bill existed.
+  if(first) cfPrefillAmount(first.id);
 }
 function cfPrefillAmount(studentId){
   const s = DB.students.find(x=>String(x.id)===String(studentId));
@@ -4477,7 +4782,7 @@ RENDER.library = function(){
         <td>${escapeHtml(b.title)}</td><td>${escapeHtml(b.author)}</td>
         <td class="tabular">${b.copies}</td><td class="tabular">${b.issued}</td>
         <td class="tabular" style="font-weight:700;color:${(b.copies-b.issued)>0?'var(--success)':'var(--danger)'}">${b.copies-b.issued}</td>
-        <td style="white-space:nowrap;"><button class="btn btn-ghost btn-sm" onclick="openIssueBook('${b.id}')">Issue</button> <button class="icon-btn" aria-label="Delete ${escapeHtml(b.title)}" onclick="deleteBook('${b.id}')">${icon('trash')}</button></td>
+        <td style="white-space:nowrap;"><button class="btn btn-ghost btn-sm" onclick="openIssueBook('${b.id}')">Issue</button> <button class="icon-btn" aria-label="Edit ${escapeHtml(b.title)}" onclick="openEditBook('${b.id}')">${icon('edit')}</button> <button class="icon-btn" aria-label="Delete ${escapeHtml(b.title)}" onclick="deleteBook('${b.id}')">${icon('trash')}</button></td>
       </tr>`).join('')}
     </tbody>
   </table></div>
@@ -4559,21 +4864,39 @@ async function deleteBook(id){
   DB.library = DB.library.filter(b=>String(b.id)!==String(id));
   RENDER.library(); saveDB(); toast('Book removed');
 }
-function openAddBook(){
+function openAddBook(id){
+  // v2.3.1: the same form edits an existing book — prefilled like the
+  // student/staff forms. Issued count is never edited directly; it moves
+  // only through Issue / Return.
+  const b = id ? DB.library.find(x=>String(x.id)===String(id)) : null;
   openModal(`
-    <div class="modal-head"><h3>Add Book</h3><button class="close-x" onclick="closeModal()">✕</button></div>
+    <div class="modal-head"><h3>${b?'Edit Book':'Add Book'}</h3><button class="close-x" onclick="closeModal()">✕</button></div>
     <div class="modal-body">
-      <div class="field"><label>Title</label><input id="bkTitle"></div>
-      <div class="grid g2"><div class="field"><label>Author</label><input id="bkAuthor"></div><div class="field"><label>Copies</label><input type="text" inputmode="decimal" id="bkCopies" value="5"></div></div>
+      <input type="hidden" id="bkEditId" value="${b?escapeHtml(b.id):''}">
+      <div class="field"><label>Title</label><input id="bkTitle" value="${b?escapeHtml(b.title):''}"></div>
+      <div class="grid g2"><div class="field"><label>Author</label><input id="bkAuthor" value="${b?escapeHtml(b.author||''):''}"></div><div class="field"><label>Copies</label><input type="text" inputmode="decimal" id="bkCopies" value="${b?(b.copies??5):5}"></div></div>
     </div>
-    <div class="modal-foot"><button class="btn btn-ghost" onclick="closeModal()">Cancel</button><button class="btn btn-primary" style="width:auto;" onclick="saveBook()">Save</button></div>
+    <div class="modal-foot"><button class="btn btn-ghost" onclick="closeModal()">Cancel</button><button class="btn btn-primary" style="width:auto;" onclick="saveBook()">${b?'Save Changes':'Save'}</button></div>
   `);
 }
+function openEditBook(id){ openAddBook(id); }
 async function saveBook(){
+  const editId = document.getElementById('bkEditId').value;
   const title = document.getElementById('bkTitle').value.trim();
   if(!title){toast('Enter a title');return;}
   const copies = readNum('bkCopies', 1);
   if(!Number.isFinite(copies) || copies < 1){ toast('Enter a valid number for Copies (e.g. 5)'); return; }
+  if(editId){
+    const existing = DB.library.find(x=>String(x.id)===String(editId));
+    // Total copies can never drop below the copies currently out on loan.
+    if(existing && copies < (existing.issued||0)){ toast('Total copies cannot be less than the '+(existing.issued||0)+' already issued — return some first'); return; }
+    const payload = {title, author:document.getElementById('bkAuthor').value||'Unknown', copies};
+    const ok = await apiUpdate('library', editId, payload);
+    if(!ok) return;
+    if(existing) Object.assign(existing, payload);
+    closeModal(); RENDER.library(); if(!cloudMode) saveDB(); toast('Book updated ✓');
+    return;
+  }
   const row = await apiCreate('library', {title,author:document.getElementById('bkAuthor').value||'Unknown',copies,issued:0});
   if(!row) return;
   DB.library.push(row);
@@ -4596,7 +4919,7 @@ RENDER.transport = function(){
       <div class="card accent">
         <div style="display:flex;justify-content:space-between;align-items:flex-start;">
           <h3>${escapeHtml(t.vehicle)}</h3>
-          <button class="icon-btn" aria-label="Delete route" onclick="deleteRoute('${t.id}')">${icon('trash')}</button>
+          <span style="display:flex;gap:2px;"><button class="icon-btn" aria-label="Edit route" onclick="openEditRoute('${t.id}')">${icon('edit')}</button><button class="icon-btn" aria-label="Delete route" onclick="deleteRoute('${t.id}')">${icon('trash')}</button></span>
         </div>
         <div style="font-family:'Fraunces';font-size:17px;font-weight:600;color:var(--ink);margin:4px 0;">${escapeHtml(t.route)}</div>
         <div class="stat-sub">Driver: ${escapeHtml(t.driver)}</div>
@@ -4610,22 +4933,29 @@ RENDER.transport = function(){
   </div>
   `;
 };
-function openAddRoute(){
+function openAddRoute(id){
+  // v2.3.1 (P0-C): the same form edits an existing route — prefilled like
+  // the student/staff edit forms. Before this, a route had no Edit control
+  // at all, so a pre-v2.3 capacity stuck at 0 could never be corrected.
+  const t = id ? DB.transport.find(x=>String(x.id)===String(id)) : null;
   openModal(`
-    <div class="modal-head"><h3>Add Transport Route</h3><button class="close-x" onclick="closeModal()">✕</button></div>
+    <div class="modal-head"><h3>${t?'Edit Transport Route':'Add Transport Route'}</h3><button class="close-x" onclick="closeModal()">✕</button></div>
     <div class="modal-body">
-      <div class="field"><label>Route Name</label><input id="trRoute" placeholder="e.g. Route A — Cantt / Model Town"></div>
+      <input type="hidden" id="trEditId" value="${t?escapeHtml(t.id):''}">
+      <div class="field"><label>Route Name</label><input id="trRoute" placeholder="e.g. Route A — Cantt / Model Town" value="${t?escapeHtml(t.route):''}"></div>
       <div class="grid g2">
-        <div class="field"><label>Vehicle</label><input id="trVehicle" placeholder="e.g. Van — LES-4432"></div>
-        <div class="field"><label>Driver Name</label><input id="trDriver" placeholder="e.g. Ghulam Rasool"></div>
+        <div class="field"><label>Vehicle</label><input id="trVehicle" placeholder="e.g. Van — LES-4432" value="${t?escapeHtml(t.vehicle):''}"></div>
+        <div class="field"><label>Driver Name</label><input id="trDriver" placeholder="e.g. Ghulam Rasool" value="${t?escapeHtml(t.driver||''):''}"></div>
       </div>
-      <div class="field"><label>Total Capacity</label><input type="text" inputmode="decimal" id="trCapacity" placeholder="24"></div>
+      <div class="field"><label>Total Capacity</label><input type="text" inputmode="decimal" id="trCapacity" placeholder="24" value="${t?(t.capacity??''):''}"></div>
       <div style="font-size:12px;color:var(--slate-soft);line-height:1.6;">Occupancy is counted automatically from the students assigned to this route on their profiles.</div>
     </div>
-    <div class="modal-foot"><button class="btn btn-ghost" onclick="closeModal()">Cancel</button><button class="btn btn-primary" style="width:auto;" onclick="saveRoute()">Save Route</button></div>
+    <div class="modal-foot"><button class="btn btn-ghost" onclick="closeModal()">Cancel</button><button class="btn btn-primary" style="width:auto;" onclick="saveRoute()">${t?'Save Changes':'Save Route'}</button></div>
   `);
 }
+function openEditRoute(id){ openAddRoute(id); }
 async function saveRoute(){
+  const editId = document.getElementById('trEditId').value;
   const route = document.getElementById('trRoute').value.trim();
   const vehicle = document.getElementById('trVehicle').value.trim();
   if(!route || !vehicle){ toast('Enter route name and vehicle'); return; }
@@ -4638,6 +4968,14 @@ async function saveRoute(){
     driver: document.getElementById('trDriver').value||'-',
     capacity
   };
+  if(editId){
+    const ok = await apiUpdate('transport', editId, payload);
+    if(!ok) return;
+    const t = DB.transport.find(x=>String(x.id)===String(editId));
+    if(t) Object.assign(t, payload);
+    closeModal(); RENDER.transport(); if(!cloudMode) saveDB(); toast('Route updated ✓');
+    return;
+  }
   const row = await apiCreate('transport', payload);
   if(!row) return;
   DB.transport.push(row);
@@ -4681,7 +5019,7 @@ RENDER.homework = function(){
         <p style="font-size:12.5px;color:var(--slate-soft);line-height:1.6;margin:6px 0 10px;">${escapeHtml(h.desc)}</p>
         <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:10px;">
           <span class="badge warn">Due ${escapeHtml(h.due)}</span>
-          ${canWrite ? `<button class="icon-btn" aria-label="Delete homework" onclick="deleteHomework('${h.id}')">${icon('trash')}</button>` : ''}
+          ${canWrite ? `<span style="display:flex;gap:2px;"><button class="icon-btn" aria-label="Edit homework" onclick="openEditHomework('${h.id}')">${icon('edit')}</button><button class="icon-btn" aria-label="Delete homework" onclick="deleteHomework('${h.id}')">${icon('trash')}</button></span>` : ''}
         </div>
         <div style="display:flex;gap:6px;flex-wrap:wrap;">
           <button class="btn btn-ghost btn-sm" onclick="hwPrint('${h.id}')">${icon('print')} Print</button>
@@ -4695,29 +5033,34 @@ RENDER.homework = function(){
   `;
 };
 let hwPhotoData = null;
-function openAddHomework(){
-  hwPhotoData = null;
+function openAddHomework(id){
+  // v2.3.1: the same form edits an existing assignment — prefilled like the
+  // student/staff/event forms. An edit with no new photo keeps the old one.
+  const h = id ? DB.homework.find(x=>String(x.id)===String(id)) : null;
+  hwPhotoData = h ? (h.photo||null) : null;
   openModal(`
-    <div class="modal-head"><h3>Assign Homework</h3><button class="close-x" onclick="closeModal()">✕</button></div>
+    <div class="modal-head"><h3>${h?'Edit Homework':'Assign Homework'}</h3><button class="close-x" onclick="closeModal()">✕</button></div>
     <div class="modal-body">
+      <input type="hidden" id="hwEditId" value="${h?escapeHtml(h.id):''}">
       <div class="grid g2">
-        <div class="field"><label>Class</label><select id="hwClass">${DB.classes.map(c=>`<option>${escapeHtml(c)}</option>`).join('')}</select></div>
-        <div class="field"><label>Subject</label><input id="hwSubject" placeholder="e.g. Mathematics"></div>
+        <div class="field"><label>Class</label><select id="hwClass">${DB.classes.map(c=>`<option ${h&&h.cls===c?'selected':''}>${escapeHtml(c)}</option>`).join('')}</select></div>
+        <div class="field"><label>Subject</label><input id="hwSubject" placeholder="e.g. Mathematics" value="${h?escapeHtml(h.subject||''):''}"></div>
       </div>
-      <div class="field"><label>Title</label><input id="hwTitle" placeholder="e.g. Exercise 4.1"></div>
-      <div class="field"><label>Due Date</label><input type="date" id="hwDue"></div>
-      <div class="field"><label>Instructions</label><textarea id="hwDesc" rows="3" placeholder="Written instructions (optional if you attach a photo below)"></textarea></div>
+      <div class="field"><label>Title</label><input id="hwTitle" placeholder="e.g. Exercise 4.1" value="${h?escapeHtml(h.title):''}"></div>
+      <div class="field"><label>Due Date</label><input type="date" id="hwDue" value="${h&&h.due&&h.due!=='-'?escapeHtml(h.due):''}"></div>
+      <div class="field"><label>Instructions</label><textarea id="hwDesc" rows="3" placeholder="Written instructions (optional if you attach a photo below)">${h?escapeHtml(h.desc||''):''}</textarea></div>
       <div class="field">
         <label>Attach a Photo (optional — e.g. a picture of the whiteboard or textbook page)</label>
         <div style="display:flex;gap:12px;align-items:flex-start;">
-          <div id="hwPhotoPreview" style="width:100px;height:75px;border-radius:8px;background:#EDE6D2;border:2px dashed var(--line);display:flex;align-items:center;justify-content:center;overflow:hidden;color:var(--slate-soft);font-size:10px;text-align:center;flex-shrink:0;">No Photo</div>
+          <div id="hwPhotoPreview" style="width:100px;height:75px;border-radius:8px;background:#EDE6D2;border:2px dashed var(--line);display:flex;align-items:center;justify-content:center;overflow:hidden;color:var(--slate-soft);font-size:10px;text-align:center;flex-shrink:0;">${h&&safeImgSrc(h.photo)?`<img src="${safeImgSrc(h.photo)}" style="width:100%;height:100%;object-fit:cover;">`:'No Photo'}</div>
           <label class="btn btn-ghost btn-sm" style="cursor:pointer;">Upload Photo<input type="file" accept="image/*" style="display:none;" onchange="handleHomeworkPhoto(event)"></label>
         </div>
       </div>
     </div>
-    <div class="modal-foot"><button class="btn btn-ghost" onclick="closeModal()">Cancel</button><button class="btn btn-primary" style="width:auto;" onclick="saveHomework()">Assign</button></div>
+    <div class="modal-foot"><button class="btn btn-ghost" onclick="closeModal()">Cancel</button><button class="btn btn-primary" style="width:auto;" onclick="saveHomework()">${h?'Save Changes':'Assign'}</button></div>
   `);
 }
+function openEditHomework(id){ openAddHomework(id); }
 function handleHomeworkPhoto(evt){
   const file = evt.target.files[0];
   if(!file) return;
@@ -4740,9 +5083,19 @@ function handleHomeworkPhoto(evt){
   reader.readAsDataURL(file);
 }
 async function saveHomework(){
+  const editId = document.getElementById('hwEditId').value;
   const title = document.getElementById('hwTitle').value.trim();
   if(!title){toast('Enter a title');return;}
-  const row = await apiCreate('homework', {cls:document.getElementById('hwClass').value||'-',subject:document.getElementById('hwSubject').value||'-',title,due:document.getElementById('hwDue').value||'-',desc:document.getElementById('hwDesc').value||'',photo:hwPhotoData});
+  const payload = {cls:document.getElementById('hwClass').value||'-',subject:document.getElementById('hwSubject').value||'-',title,due:document.getElementById('hwDue').value||'-',desc:document.getElementById('hwDesc').value||'',photo:hwPhotoData};
+  if(editId){
+    const ok = await apiUpdate('homework', editId, payload);
+    if(!ok) return;
+    const h = DB.homework.find(x=>String(x.id)===String(editId));
+    if(h) Object.assign(h, payload);
+    closeModal(); RENDER.homework(); if(!cloudMode) saveDB(); toast('Homework updated ✓');
+    return;
+  }
+  const row = await apiCreate('homework', payload);
   if(!row) return;
   DB.homework.push(row);
   closeModal(); RENDER.homework(); if(!cloudMode) saveDB(); toast('Homework assigned ✓');
@@ -5033,6 +5386,7 @@ RENDER.complaints = function(){
         <p>${escapeHtml(c.message)}</p>
         ${c.reply ? `<div style="background:#F0EADA;border-radius:8px;padding:10px 12px;margin-top:8px;font-size:12.5px;line-height:1.6;"><b style="color:var(--ink);">School's Reply:</b> ${escapeHtml(c.reply)}</div>` : ''}
         <div style="display:flex;gap:6px;flex-wrap:wrap;margin-top:10px;">
+          <button class="btn btn-ghost btn-sm" onclick="openEditComplaint('${c.id}')">${icon('edit')} Edit</button>
           ${c.status!=='Resolved' ? `<button class="btn btn-ghost btn-sm" onclick="openReplyComplaint('${c.id}')">${icon('edit')} Reply / Update Status</button>` : ''}
           ${c.status!=='Resolved' ? `<button class="btn btn-ghost btn-sm" onclick="resolveComplaint('${c.id}')">Mark Resolved</button>` : ''}
           <button class="btn btn-ghost btn-sm" onclick="deleteComplaint('${c.id}')">${icon('trash')} Delete</button>
@@ -5065,24 +5419,41 @@ async function saveComplaintReply(id){
   if(c) Object.assign(c, payload);
   closeModal(); RENDER.complaints(); if(!cloudMode) saveDB(); toast('Complaint updated ✓');
 }
-function openAddComplaint(){
+function openAddComplaint(id){
+  // v2.3.1: the same form edits a filed complaint's own details (name /
+  // subject / priority / message) — prefilled like the student/staff forms.
+  // Status and the school's reply are NOT edited here; they change only
+  // through Reply / Update Status and Mark Resolved.
+  const c = id ? DB.complaints.find(x=>String(x.id)===String(id)) : null;
   openModal(`
-    <div class="modal-head"><h3>New Complaint</h3><button class="close-x" onclick="closeModal()">✕</button></div>
+    <div class="modal-head"><h3>${c?'Edit Complaint':'New Complaint'}</h3><button class="close-x" onclick="closeModal()">✕</button></div>
     <div class="modal-body">
-      <div class="field"><label>Your Name</label><input id="cpFrom" value="${escapeHtml(DB.user.name)}"></div>
+      <input type="hidden" id="cpEditId" value="${c?escapeHtml(c.id):''}">
+      <div class="field"><label>Your Name</label><input id="cpFrom" value="${escapeHtml(c?c.from:DB.user.name)}"></div>
       <div class="grid g2">
-        <div class="field"><label>Subject</label><input id="cpSubject"></div>
-        <div class="field"><label>Priority</label><select id="cpPriority"><option>Low</option><option selected>Medium</option><option>High</option></select></div>
+        <div class="field"><label>Subject</label><input id="cpSubject" value="${c?escapeHtml(c.subject):''}"></div>
+        <div class="field"><label>Priority</label><select id="cpPriority">${['Low','Medium','High'].map(p=>`<option ${c&&c.priority===p?'selected':( !c&&p==='Medium'?'selected':'')}>${p}</option>`).join('')}</select></div>
       </div>
-      <div class="field"><label>Message</label><textarea id="cpMessage" rows="3"></textarea></div>
+      <div class="field"><label>Message</label><textarea id="cpMessage" rows="3">${c?escapeHtml(c.message||''):''}</textarea></div>
     </div>
-    <div class="modal-foot"><button class="btn btn-ghost" onclick="closeModal()">Cancel</button><button class="btn btn-primary" style="width:auto;" onclick="saveComplaint()">Submit</button></div>
+    <div class="modal-foot"><button class="btn btn-ghost" onclick="closeModal()">Cancel</button><button class="btn btn-primary" style="width:auto;" onclick="saveComplaint()">${c?'Save Changes':'Submit'}</button></div>
   `);
 }
+function openEditComplaint(id){ openAddComplaint(id); }
 async function saveComplaint(){
+  const editId = document.getElementById('cpEditId').value;
   const subject = document.getElementById('cpSubject').value.trim();
   if(!subject){toast('Enter a subject');return;}
-  const row = await apiCreate('complaints', {from:document.getElementById('cpFrom').value||'Anonymous',subject,message:document.getElementById('cpMessage').value||'',priority:document.getElementById('cpPriority').value,reply:'',status:'Open',date:new Date().toISOString().slice(0,10)});
+  const payload = {from:document.getElementById('cpFrom').value||'Anonymous', subject, message:document.getElementById('cpMessage').value||'', priority:document.getElementById('cpPriority').value};
+  if(editId){
+    const ok = await apiUpdate('complaints', editId, payload);
+    if(!ok) return;
+    const c = DB.complaints.find(x=>String(x.id)===String(editId));
+    if(c) Object.assign(c, payload);
+    closeModal(); RENDER.complaints(); if(!cloudMode) saveDB(); toast('Complaint updated ✓');
+    return;
+  }
+  const row = await apiCreate('complaints', {...payload, reply:'', status:'Open', date:new Date().toISOString().slice(0,10)});
   if(!row) return;
   DB.complaints.unshift(row);
   closeModal(); RENDER.complaints(); if(!cloudMode) saveDB(); toast('Complaint submitted ✓');
@@ -5234,7 +5605,9 @@ RENDER.reports = function(){
     const map = dedupeAttendanceStatuses(recs);
     let p=0, t=0;
     Object.values(map).forEach(v=>{ t++; if(v==='P') p++; });
-    return { cls:c, pct: t?Math.round(p/t*100):null, days: [...new Set(recs.map(a=>a.date))].length };
+    // v2.3.1 (P0-B): "days" counts only dates with at least one VALID
+    // (enrolled) record — a row holding only foreign keys marks no day.
+    return { cls:c, pct: t?Math.round(p/t*100):null, days: [...new Set(Object.keys(map).map(k=>k.split('|')[0]))].length };
   });
   const defaulters = defaultersList(DB.students);
   content().innerHTML = `
@@ -5607,78 +5980,111 @@ function trashLabel(collection, row){
 // Loads the trash (cloud: GET ?deleted=true per collection; demo: DB.trash)
 // and the activity log (cloud only) into the Settings card. Called on every
 // RENDER.settings() and by the Refresh button.
-async function loadTrashAndActivity(){
-  const trashEl = document.getElementById('trashList');
-  const logEl = document.getElementById('activityLog');
-  if(!trashEl && !logEl) return; // user navigated away from Settings
-  if(trashEl){
-    try{
-      let groups = [];
-      if(cloudMode){
-        const results = await Promise.allSettled(TRASH_COLLECTIONS.map(c => apiFetch('/'+c.endpoint+'?deleted=true')));
-        results.forEach((r, i) => {
-          if(r.status === 'fulfilled' && Array.isArray(r.value) && r.value.length){
-            groups.push({ label: TRASH_COLLECTIONS[i].label, endpoint: TRASH_COLLECTIONS[i].endpoint, rows: r.value });
-          }
-        });
-      }else{
-        if(!Array.isArray(DB.trash)) DB.trash = [];
-        TRASH_COLLECTIONS.forEach(c => {
-          const rows = DB.trash.filter(t=>t.collection===c.endpoint).map(t=>({ ...t.row, deletedAt: t.deletedAt }));
-          if(rows.length) groups.push({ label: c.label, endpoint: c.endpoint, rows });
-        });
-      }
-      if(!groups.length){
-        trashEl.innerHTML = '<div style="font-size:13px;color:var(--slate-soft);">Trash is empty — nothing has been deleted.</div>';
-      }else{
-        trashEl.innerHTML = groups.map(g => `
-          <div style="margin-bottom:12px;">
-            <div style="font-size:12px;font-weight:800;letter-spacing:.4px;text-transform:uppercase;color:var(--slate-soft);margin-bottom:6px;">${escapeHtml(g.label)} (${g.rows.length})</div>
-            ${g.rows.map(row => `
-              <div style="display:flex;align-items:center;gap:10px;padding:8px 10px;border:1px solid var(--line);border-radius:8px;margin-bottom:6px;">
-                <div style="flex:1;min-width:0;">
-                  <div style="font-size:13.5px;font-weight:600;color:var(--ink);overflow:hidden;text-overflow:ellipsis;white-space:nowrap;">${escapeHtml(trashLabel(g.endpoint, row))}</div>
-                  <div style="font-size:11.5px;color:var(--slate-soft);">Deleted ${escapeHtml(fmtTrashDate(row.deletedAt))}</div>
-                </div>
-                <button class="btn btn-ghost btn-sm" onclick="trashRestore('${escapeHtml(g.endpoint)}','${escapeHtml(row.id)}')">Restore</button>
-                <button class="btn btn-danger btn-sm" onclick="trashPurge('${escapeHtml(g.endpoint)}','${escapeHtml(row.id)}')">Delete forever</button>
-              </div>`).join('')}
-          </div>`).join('');
-      }
-    }catch(e){
-      trashEl.innerHTML = '<div style="font-size:13px;color:var(--danger);">Could not load trash: ' + escapeHtml(e.message) + '</div>';
-    }
-  }
-  if(logEl){
-    if(!cloudMode){
-      logEl.innerHTML = '<div style="font-size:13px;color:var(--slate-soft);">Activity log is available in cloud mode — connect a backend to see who changed what.</div>';
-    }else{
-      try{
-        const rows = await apiFetch('/audit-logs?limit=200');
-        if(!Array.isArray(rows) || !rows.length){
-          logEl.innerHTML = '<div style="font-size:13px;color:var(--slate-soft);">No activity yet.</div>';
-        }else{
-          logEl.innerHTML = `
-          <div style="overflow-x:auto;">
-          <table style="width:100%;border-collapse:collapse;font-size:12.5px;">
-            <thead><tr style="text-align:left;color:var(--slate-soft);border-bottom:1px solid var(--line);">
-              <th style="padding:6px 8px;">Action</th><th style="padding:6px 8px;">Item</th><th style="padding:6px 8px;">By</th><th style="padding:6px 8px;">When</th>
-            </tr></thead>
-            <tbody>
-            ${rows.map(r => `<tr style="border-bottom:1px solid var(--line);">
-              <td style="padding:6px 8px;font-weight:700;">${escapeHtml(r.action || '')}</td>
-              <td style="padding:6px 8px;">${escapeHtml(r.collection || '—')}</td>
-              <td style="padding:6px 8px;">${escapeHtml(r.userName || 'System / public form')}</td>
-              <td style="padding:6px 8px;white-space:nowrap;">${escapeHtml(fmtTrashDate(r.createdAt))}</td>
-            </tr>`).join('')}
-            </tbody>
-          </table>
-          </div>`;
+//
+// v2.3.1 (P1-4) — why this was rewritten: the old loader awaited all 18
+// trash requests before it even STARTED the activity log, and plain fetch()
+// never times out. One stalled request (free-tier backend, queued
+// connection) therefore left BOTH panels on "Loading…" forever — and no
+// error path could ever fire, because a stalled fetch neither resolves nor
+// rejects, so the try/catch could never run. Trash and activity now load
+// independently, every request has a timeout, a failed load says so instead
+// of pretending the trash is empty, and results are written to the elements
+// that are live when the load finishes (a re-render mid-load used to strand
+// the results in a detached node while the panel still said "Loading…").
+const TRASH_FETCH_TIMEOUT_MS = 25000; // per request; the backend is already warm by the time Settings opens
+let trashLoadRun = 0; // generation counter — only the newest load may paint
+async function loadTrashAndActivity(opts){
+  const run = ++trashLoadRun;
+  const timeoutMs = (opts && opts.timeoutMs) || TRASH_FETCH_TIMEOUT_MS;
+  // Independent: a slow trash load can no longer block the activity log.
+  await Promise.allSettled([loadTrashPanel(timeoutMs, run), loadActivityPanel(timeoutMs, run)]);
+}
+async function loadTrashPanel(timeoutMs, run){
+  if(!document.getElementById('trashList')) return; // user navigated away from Settings
+  try{
+    let groups = [];
+    let failed = 0;
+    if(cloudMode){
+      const results = await Promise.allSettled(TRASH_COLLECTIONS.map(c => apiFetch('/'+c.endpoint+'?deleted=true', { timeoutMs })));
+      results.forEach((r, i) => {
+        if(r.status === 'fulfilled' && Array.isArray(r.value) && r.value.length){
+          groups.push({ label: TRASH_COLLECTIONS[i].label, endpoint: TRASH_COLLECTIONS[i].endpoint, rows: r.value });
+        } else if(r.status === 'rejected'){
+          failed++; // never silently swallowed: a failed section is reported below
         }
-      }catch(e){
-        logEl.innerHTML = '<div style="font-size:13px;color:var(--danger);">Could not load activity log: ' + escapeHtml(e.message) + '</div>';
-      }
+      });
+    }else{
+      if(!Array.isArray(DB.trash)) DB.trash = [];
+      TRASH_COLLECTIONS.forEach(c => {
+        const rows = DB.trash.filter(t=>t.collection===c.endpoint).map(t=>({ ...t.row, deletedAt: t.deletedAt }));
+        if(rows.length) groups.push({ label: c.label, endpoint: c.endpoint, rows });
+      });
     }
+    // Re-query the element at paint time: RENDER.settings() may have
+    // replaced it while the fetch was in flight.
+    const trashEl = document.getElementById('trashList');
+    if(!trashEl || run !== trashLoadRun) return; // navigated away, or a newer load started
+    const failedNote = failed ? '<div style="font-size:12.5px;color:var(--danger);margin-top:8px;">'+failed+' section'+(failed===1?'':'s')+' could not be loaded — check your connection and press Refresh to try again.</div>' : '';
+    if(!groups.length){
+      trashEl.innerHTML = failed
+        ? '<div style="font-size:13px;color:var(--danger);">Could not load trash — the server did not answer. Check your connection and press Refresh to try again.</div>'
+        : '<div style="font-size:13px;color:var(--slate-soft);">Trash is empty — nothing has been deleted.</div>';
+    }else{
+      trashEl.innerHTML = groups.map(g => `
+        <div style="margin-bottom:12px;">
+          <div style="font-size:12px;font-weight:800;letter-spacing:.4px;text-transform:uppercase;color:var(--slate-soft);margin-bottom:6px;">${escapeHtml(g.label)} (${g.rows.length})</div>
+          ${g.rows.map(row => `
+            <div style="display:flex;align-items:center;gap:10px;padding:8px 10px;border:1px solid var(--line);border-radius:8px;margin-bottom:6px;">
+              <div style="flex:1;min-width:0;">
+                <div style="font-size:13.5px;font-weight:600;color:var(--ink);overflow:hidden;text-overflow:ellipsis;white-space:nowrap;">${escapeHtml(trashLabel(g.endpoint, row))}</div>
+                <div style="font-size:11.5px;color:var(--slate-soft);">Deleted ${escapeHtml(fmtTrashDate(row.deletedAt))}</div>
+              </div>
+              <button class="btn btn-ghost btn-sm" onclick="trashRestore('${escapeHtml(g.endpoint)}','${escapeHtml(row.id)}')">Restore</button>
+              <button class="btn btn-danger btn-sm" onclick="trashPurge('${escapeHtml(g.endpoint)}','${escapeHtml(row.id)}')">Delete forever</button>
+            </div>`).join('')}
+        </div>`).join('') + failedNote;
+    }
+  }catch(e){
+    const trashEl = document.getElementById('trashList');
+    if(!trashEl || run !== trashLoadRun) return;
+    trashEl.innerHTML = '<div style="font-size:13px;color:var(--danger);">Could not load trash: ' + escapeHtml(e.message) + '</div>';
+  }
+}
+async function loadActivityPanel(timeoutMs, run){
+  if(!document.getElementById('activityLog')) return; // user navigated away from Settings
+  if(!cloudMode){
+    const logEl = document.getElementById('activityLog');
+    if(logEl && run === trashLoadRun) logEl.innerHTML = '<div style="font-size:13px;color:var(--slate-soft);">Activity log is available in cloud mode — connect a backend to see who changed what.</div>';
+    return;
+  }
+  try{
+    const rows = await apiFetch('/audit-logs?limit=200', { timeoutMs });
+    const logEl = document.getElementById('activityLog');
+    if(!logEl || run !== trashLoadRun) return;
+    if(!Array.isArray(rows) || !rows.length){
+      logEl.innerHTML = '<div style="font-size:13px;color:var(--slate-soft);">No activity yet.</div>';
+    }else{
+      logEl.innerHTML = `
+      <div style="overflow-x:auto;">
+      <table style="width:100%;border-collapse:collapse;font-size:12.5px;">
+        <thead><tr style="text-align:left;color:var(--slate-soft);border-bottom:1px solid var(--line);">
+          <th style="padding:6px 8px;">Action</th><th style="padding:6px 8px;">Item</th><th style="padding:6px 8px;">By</th><th style="padding:6px 8px;">When</th>
+        </tr></thead>
+        <tbody>
+        ${rows.map(r => `<tr style="border-bottom:1px solid var(--line);">
+          <td style="padding:6px 8px;font-weight:700;">${escapeHtml(r.action || '')}</td>
+          <td style="padding:6px 8px;">${escapeHtml(r.collection || '—')}</td>
+          <td style="padding:6px 8px;">${escapeHtml(r.userName || 'System / public form')}</td>
+          <td style="padding:6px 8px;white-space:nowrap;">${escapeHtml(fmtTrashDate(r.createdAt))}</td>
+        </tr>`).join('')}
+        </tbody>
+      </table>
+      </div>`;
+    }
+  }catch(e){
+    const logEl = document.getElementById('activityLog');
+    if(!logEl || run !== trashLoadRun) return;
+    logEl.innerHTML = '<div style="font-size:13px;color:var(--danger);">Could not load activity log: ' + escapeHtml(e.message) + '</div>';
   }
 }
 async function trashRestore(collection, id){
@@ -6100,6 +6506,28 @@ async function copyAdmissionLink(){
   }
 }
 
+/* ---------- SESSION RESTORE SPLASH (v2.3.1, P1-1) ----------
+   A saved cloud session is validated asynchronously and can take ~10s
+   (Render waking up). The login form used to sit there the whole time, so
+   every reload looked like a logout. While a restore is in flight the
+   login form is hidden and this neutral splash shows instead; the form
+   only comes back if the restore actually fails. */
+function showSessionSplash(){
+  const ls = document.getElementById('login-screen');
+  const sp = document.getElementById('session-splash');
+  if(ls) ls.style.display = 'none';
+  if(sp) sp.style.display = 'flex';
+}
+function hideSessionSplash(){
+  const sp = document.getElementById('session-splash');
+  if(sp) sp.style.display = 'none';
+}
+function showLoginScreen(){
+  hideSessionSplash();
+  const ls = document.getElementById('login-screen');
+  if(ls) ls.style.display = 'grid';
+}
+
 /* ---------- INIT ---------- */
 // Public admission form (?apply=<schoolId>): standalone mode — no login, no
 // app nav, no saved-session restore. The login screen is hidden by
@@ -6112,7 +6540,15 @@ if(localFallback){
   const urlInput = document.getElementById('apiUrlInput');
   if(savedUrl && urlInput) urlInput.value = savedUrl;
 }
-(async function resumeSession(){
+// v2.3.1 (P1-1): a saved session exists, so hide the login form at once
+// and show the restore splash BEFORE the async validation starts —
+// otherwise the form flashes for the whole ~10s the check takes.
+if(!applyParam && authToken && API_BASE) showSessionSplash();
+resumeSavedSession();
+// v2.3.1 (P1-1): named (not an IIFE) so the harness can drive the success
+// and failure paths directly. Behaviour is unchanged: public-form mode and
+// no-saved-session both leave the login screen exactly as it was.
+async function resumeSavedSession(){
   if(applyParam) return; // public form mode — never auto-enter the app
   if(!authToken || !API_BASE) return; // no saved cloud session — show the login screen as normal
   try{
@@ -6133,6 +6569,9 @@ if(localFallback){
     // token, so the next reload can resume the session.
     authToken = ''; API_BASE = ''; cloudMode = false;
     if(shouldDropSavedSession(e) && localFallback){ localStorage.removeItem('erp_token'); localStorage.removeItem('erp_api_base'); }
+    // v2.3.1 (P1-1): the splash hid the login form — bring it back now that
+    // the restore has failed, so the user can log in again.
+    showLoginScreen();
     const st = document.getElementById('cloudStatus');
     if(st){
       if(shouldDropSavedSession(e)){
@@ -6144,7 +6583,7 @@ if(localFallback){
       }
     }
   }
-})();
+}
 </script>
 </body>
 </html>

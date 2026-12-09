@@ -810,7 +810,7 @@ async function saveDB(){
 // parentUrdu is deliberately NOT in this list: it is a per-device, per-user
 // display preference, not a school setting — it stays in the local snapshot
 // only, so one parent switching to Urdu never flips it for the whole school.
-const SYNCED_SETTINGS_KEYS = ['feeStructure','staffAttendance','sections','academicYear','gradeScale','paymentDetails','setupDone','rollCounter','certCounter','classes'];
+const SYNCED_SETTINGS_KEYS = ['feeStructure','staffAttendance','sections','academicYear','gradeScale','paymentDetails','setupDone','rollCounter','certCounter','classes','rollPrefix'];
 const LOCAL_ONLY_KEYS = ['parentUrdu'];
 let cloudSettingsId = null; // id of this school's settings record (null until first save)
 // Upsert this school's settings record in cloud mode. Returns true when the
@@ -821,6 +821,13 @@ async function saveCloudSettings(){
   if(!cloudMode) return true;
   const payload = {};
   SYNCED_SETTINGS_KEYS.forEach(k=>{ payload[k] = DB[k]; });
+  // v2.7.1 Fix 1: the roll prefix lives on DB.settings (not a top-level
+  // key) — it rides in the same generic settings record, exactly like the
+  // v2.5 absent-alert template below. The SYNCED_SETTINGS_KEYS entry
+  // keeps the key in the record; this line supplies its value, since the
+  // generic loop above would read the top-level DB.rollPrefix, which
+  // does not exist.
+  payload.rollPrefix = DB.settings.rollPrefix || '';
   // v2.5: the absent-alert template lives on DB.settings (not a synced
   // top-level key) — it rides in the same generic settings record, which
   // the backend stores/merges as plain JSON with no field whitelist, so no
@@ -1109,6 +1116,7 @@ function settingsToSchoolPayload(){
 async function loadFromAPI(){
   cloudSettingsId = null; // re-discovered from GET /settings below; never reuse another school's id
   let cloudAbsentTemplate; // v2.5: absent-alert template from the settings record — re-applied after the school record rebuilds DB.settings below
+  let cloudRollPrefix; // v2.7.1 Fix 1: same pattern — roll prefix from the settings record, re-applied after the school record rebuilds DB.settings below
   // Parents never fetch payruns (backend returns 403) or settings (they do
   // not need the fee structure) — skipping them here keeps a 403 from ever
   // looking like a failed load for a parent login.
@@ -1155,6 +1163,7 @@ async function loadFromAPI(){
         if(rec.id) cloudSettingsId = rec.id;
         SYNCED_SETTINGS_KEYS.forEach(k=>{ if(rec[k] !== undefined) DB[k] = rec[k]; });
         if(typeof rec.absentAlertTemplate === 'string') cloudAbsentTemplate = rec.absentAlertTemplate;
+        if(typeof rec.rollPrefix === 'string') cloudRollPrefix = rec.rollPrefix;
       }
     }catch(e){ failed.push('settings'); }
   }
@@ -1173,7 +1182,9 @@ async function loadFromAPI(){
     // v2.5: schoolToSettings rebuilds DB.settings from the /school record,
     // which has no template column — re-apply the template read from the
     // settings record above (undefined = never set: keep the default).
-    if(mapped){ DB.settings = mapped; if(cloudAbsentTemplate !== undefined) DB.settings.absentAlertTemplate = cloudAbsentTemplate; }
+    // v2.7.1 Fix 1: same for the roll prefix — the /school record has no
+    // rollPrefix column, so without this the prefix would be lost on load.
+    if(mapped){ DB.settings = mapped; if(cloudAbsentTemplate !== undefined) DB.settings.absentAlertTemplate = cloudAbsentTemplate; if(cloudRollPrefix !== undefined) DB.settings.rollPrefix = cloudRollPrefix; }
   }catch(e){ failed.push('school'); schoolLoadError = e; }
 
   restoreLocalOnlyKeys();
@@ -1522,7 +1533,12 @@ function safeImgSrc(v){
   return escapeHtml(s);
 }
 // Roll numbers: max existing numeric suffix + 1, never reused after a deletion (P0-11).
+// v2.7.1 Fix 1: the prefix comes from DB.settings.rollPrefix (Settings →
+// Institute & Support), trimmed, defaulting to 'MA-' when unset/blank —
+// so a school whose series is MPS-1001… gets MPS-1011 next. Existing rolls
+// are never rewritten; only the next value is affected.
 function nextRollNumber(){
+  const prefix = (DB.settings && typeof DB.settings.rollPrefix === 'string' && DB.settings.rollPrefix.trim()) ? DB.settings.rollPrefix.trim() : 'MA-';
   let max = 1000;
   (DB.students||[]).forEach(s=>{
     const m = String(s.roll||'').match(/(\d+)\s*$/);
@@ -1530,9 +1546,9 @@ function nextRollNumber(){
   });
   let n = max + 1;
   const used = new Set((DB.students||[]).map(s=>String(s.roll||'')));
-  while(used.has('MA-'+n)) n++;
+  while(used.has(prefix+n)) n++;
   DB.rollCounter = Math.max(DB.rollCounter||0, n);
-  return 'MA-'+n;
+  return prefix+n;
 }
 // Certificate numbers (v2.4): unique and sequential per school
 // (CERT-0001, CERT-0002, …) — same max-suffix+1 pattern as
@@ -2328,7 +2344,7 @@ function startEmptySchool(){
   DB.academicYear = '2026-27';
   DB.rollCounter = 1000;
   DB.setupDone = false;
-  DB.settings = { schoolName: keepName && keepName!=='Minhas Academy' ? keepName : 'My School', tagline:'School & Academy Management', primary:'#13233F', gold:'#C0973B', contact:'', address:'', logoLetter:'M', logoImage:null };
+  DB.settings = { schoolName: keepName && keepName!=='Minhas Academy' ? keepName : 'My School', tagline:'School & Academy Management', primary:'#13233F', gold:'#C0973B', contact:'', address:'', rollPrefix:'MA-', logoLetter:'M', logoImage:null };
   saveDB();
   if(document.getElementById('app-screen').classList.contains('active')){
     applyBranding(); buildNav(); showSetupWizard();
@@ -2766,6 +2782,7 @@ RENDER.admissions = function(){
             <span>Class ${escapeHtml(a.cls)} · ${escapeHtml(a.phone)}</span>
             <div style="margin-top:8px;display:flex;gap:6px;flex-wrap:wrap;">
               <button class="btn btn-ghost btn-sm" onclick="openEditAdmission('${a.id}')" style="padding:3px 8px;font-size:10.5px;">Edit</button>
+              <button class="btn btn-ghost btn-sm" onclick="deleteAdmission('${a.id}')" style="padding:3px 8px;font-size:10.5px;">Delete</button>
               ${stages.filter(s=>s!==a.stage).map(s=>`<button class="btn btn-ghost btn-sm" onclick="moveAdmission('${a.id}','${s}')" style="padding:3px 8px;font-size:10.5px;">${s}</button>`).join('')}
               ${a.stage==='Admitted' ? admissionEnrollAction(a) : ''}
             </div>
@@ -2836,10 +2853,28 @@ function openAddAdmission(id){
         <div class="field"><label>Contact Number</label><input id="naPhone" value="${a?escapeHtml(a.phone||''):''}"></div>
       </div>
     </div>
-    <div class="modal-foot"><button class="btn btn-ghost" onclick="closeModal()">Cancel</button><button class="btn btn-primary" style="width:auto;" onclick="saveAdmission()">${a?'Save Changes':'Add to Pipeline'}</button></div>
+    <div class="modal-foot"><button class="btn btn-ghost" onclick="closeModal()">Cancel</button>${a?`<button class="btn btn-ghost" onclick="deleteAdmission('${a.id}')">Delete</button>`:''}<button class="btn btn-primary" style="width:auto;" onclick="saveAdmission()">${a?'Save Changes':'Add to Pipeline'}</button></div>
   `);
 }
 function openEditAdmission(id){ openAddAdmission(id); }
+// v2.7.1 (Fix 2): delete an inquiry. Mirrors deleteStudent: native confirm,
+// apiRemove (Trash in demo mode, soft-delete in cloud mode — see apiRemove),
+// then remove locally, re-render, save and toast. The enrolled student
+// record is NEVER deleted — only the inquiry is removed.
+async function deleteAdmission(id){
+  const a = DB.admissions.find(x=>String(x.id)===String(id));
+  if(!a){ toast('Inquiry not found'); return; }
+  const st = enrolledStudentFor(a);
+  const msg = st
+    ? 'Delete this inquiry? The enrolled student record will NOT be deleted — only the inquiry is removed. You can restore the inquiry later from Trash in Settings.'
+    : 'Delete this inquiry? You can restore it later from Trash in Settings.';
+  if(!confirm(msg)) return;
+  const ok = await apiRemove('admissions', id);
+  if(!ok) return; // cloud delete failed — record stays (mirrors deleteStudent)
+  DB.admissions = DB.admissions.filter(x=>String(x.id)!==String(id));
+  closeModal(); // no-op when called from a pipeline card; closes the Edit modal when called from there
+  RENDER.admissions(); saveDB(); toast('Inquiry removed');
+}
 async function saveAdmission(){
   const editId = document.getElementById('naEditId').value;
   const name = document.getElementById('naName').value.trim();
@@ -5072,7 +5107,13 @@ function saveFeeStructure(cls){
 // the wording can never drift apart again. The text is sendFeeReminder's
 // exact message, unchanged.
 function feeReminderMessage(s){
-  return `Assalam-o-Alaikum ${s.parent},\n\nThis is a gentle reminder from *${DB.settings.schoolName}* that ${s.name}'s (Class ${s.cls}-${s.sec}, Roll ${s.roll}) school fee of *${fmt(studentDues(s))}* is currently pending. As a reminder, fees are due by the *1st of every month*.\n\nKindly clear the dues at your earliest convenience. For any questions, feel free to contact us at ${DB.settings.contact}.\n\nJazakAllah Khair.`;
+  // v2.7.1 (Fix 3): the contact sentence is included ONLY when a contact
+  // number is set in Settings — a blank contact used to print "contact us
+  // at .". The sentence is appended to the same paragraph, so omitting it
+  // leaves no dangling period and no double blank line.
+  const contact = (DB.settings.contact||'').trim();
+  const contactLine = contact ? ` For any questions, feel free to contact us at ${contact}.` : '';
+  return `Assalam-o-Alaikum ${s.parent},\n\nThis is a gentle reminder from *${DB.settings.schoolName}* that ${s.name}'s (Class ${s.cls}-${s.sec}, Roll ${s.roll}) school fee of *${fmt(studentDues(s))}* is currently pending. As a reminder, fees are due by the *1st of every month*.\n\nKindly clear the dues at your earliest convenience.${contactLine}\n\nJazakAllah Khair.`;
 }
 // Opens ONE defaulter's WhatsApp chat with the shared reminder text. Called
 // only from a user tap — remindAllDefaulters (first chat) and remindQueueNext
@@ -7227,6 +7268,8 @@ RENDER.settings = function(){
     <div class="card">
       <div class="card-head"><h2>Institute &amp; Support</h2></div>
       <div class="field"><label>Contact Number</label><input id="stContact" value="${escapeHtml(s.contact)}"></div>
+      <div class="field"><label>Roll number prefix</label><input id="stRollPrefix" value="${escapeHtml(s.rollPrefix||'MA-')}" placeholder="MA-" style="width:120px;">
+      <div style="font-size:12px;color:var(--slate-soft);margin-top:6px;line-height:1.6;">New students get rolls like MPS-1001. Existing rolls never change.</div></div>
       <div class="field"><label>Address</label><input id="stAddr" value="${escapeHtml(s.address)}"></div>
       <div class="field"><label>Academic Year / Session</label><input id="stYear" value="${escapeHtml(DB.academicYear||'')}"></div>
       <div class="field"><label>Grade Scale</label><select id="stGradeScale">
@@ -7762,6 +7805,9 @@ async function saveSettings(){
   DB.settings.tagline = document.getElementById('stTag').value || DB.settings.tagline;
   DB.settings.logoLetter = (document.getElementById('stLetter').value || DB.settings.logoLetter).toUpperCase();
   DB.settings.contact = document.getElementById('stContact')?.value || DB.settings.contact;
+  // v2.7.1 Fix 1: roll number prefix, trimmed; blank falls back to 'MA-' in nextRollNumber().
+  const rpEl = document.getElementById('stRollPrefix');
+  if(rpEl) DB.settings.rollPrefix = rpEl.value.trim();
   DB.settings.address = document.getElementById('stAddr')?.value || DB.settings.address;
   DB.academicYear = document.getElementById('stYear')?.value || DB.academicYear;
   DB.gradeScale = document.getElementById('stGradeScale')?.value || DB.gradeScale;

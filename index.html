@@ -1715,6 +1715,31 @@ function closeModal(){
   document.getElementById('overlay').classList.remove('active');
   pendingAdmissionId = null; // never let a cancelled enrolment flip a later, unrelated admission
 }
+// v2.8.1 (B2): ONE shared in-app confirm modal, replacing native confirm()
+// in the delete paths. Native confirm() is silently auto-dismissed by some
+// cloud test browsers, so a delete looked unresponsive even though the
+// backend delete itself works fine — this modal uses the app's own
+// openModal/closeModal and only runs the delete on a real Delete tap.
+// Cancel (or the ✕) clears the pending callback and does nothing.
+let _confirmActionCb = null;
+function confirmAction(title, message, onConfirm){
+  _confirmActionCb = (typeof onConfirm === 'function') ? onConfirm : null;
+  openModal(`
+    <div class="modal-head"><h3>${escapeHtml(title)}</h3><button class="close-x" onclick="cancelConfirmAction()" aria-label="Close">✕</button></div>
+    <div class="modal-body"><div style="font-size:13.5px;color:var(--slate-soft);line-height:1.7;">${escapeHtml(message)}</div></div>
+    <div class="modal-foot"><button class="btn btn-ghost" onclick="cancelConfirmAction()">Cancel</button><button class="btn btn-danger" style="width:auto;" onclick="runConfirmAction()">Delete</button></div>
+  `);
+}
+function cancelConfirmAction(){
+  _confirmActionCb = null;
+  closeModal();
+}
+function runConfirmAction(){
+  const cb = _confirmActionCb;
+  _confirmActionCb = null;
+  closeModal();
+  if(cb) cb();
+}
 document.getElementById('overlay').addEventListener('click',e=>{ if(e.target.id==='overlay') closeModal(); });
 function fmt(n){ return 'Rs ' + Number(n).toLocaleString('en-PK'); }
 // Tolerant number parsing (v2.3). Users type money the way the app prints it
@@ -1743,6 +1768,19 @@ function readNum(id, fallback){
   if(!el) return fallback;
   const raw = el.value;
   if(raw === null || raw === undefined || String(raw).trim()==='') return fallback;
+  const n = parseNum(raw);
+  return Number.isFinite(n) ? n : NaN;
+}
+// v2.8.1 (A — fee-structure blank heads): readNum's fallback turns a blank
+// field into 0, which saveFeeStructure then stored as an explicit 0 —
+// killing the derived "(from students)" tuition display, which only shows
+// when the head is null. Blank/missing -> null (unset, never 0); text that
+// does not parse -> NaN (caller refuses the save, never stores 0 for it).
+function readNumOrNull(id){
+  const el = document.getElementById(id);
+  if(!el) return null;
+  const raw = el.value;
+  if(raw === null || raw === undefined || String(raw).trim()==='') return null;
   const n = parseNum(raw);
   return Number.isFinite(n) ? n : NaN;
 }
@@ -2318,11 +2356,12 @@ async function saveStudent(){
   toast('Student added successfully ✓');
 }
 async function deleteStudent(id){
-  if(!confirm('Delete this student? You can restore them later from Trash in Settings. Their fee history stays linked to the deleted record id.')) return;
-  const ok = await apiRemove('students', id);
-  if(!ok) return; // cloud delete failed — record stays (P1-10)
-  DB.students = DB.students.filter(s=>String(s.id)!==String(id));
-  RENDER.students(); saveDB(); toast('Student record removed');
+  confirmAction('Delete student?', 'Delete this student? You can restore them later from Trash in Settings. Their fee history stays linked to the deleted record id.', async ()=>{
+    const ok = await apiRemove('students', id);
+    if(!ok) return; // cloud delete failed — record stays (P1-10)
+    DB.students = DB.students.filter(s=>String(s.id)!==String(id));
+    RENDER.students(); saveDB(); toast('Student record removed');
+  });
 }
 
 /* ---------------- PROMOTION / SESSION ROLLOVER (P1-2) ---------------- */
@@ -2910,12 +2949,13 @@ async function deleteAdmission(id){
   const msg = st
     ? 'Delete this inquiry? The enrolled student record will NOT be deleted — only the inquiry is removed. You can restore the inquiry later from Trash in Settings.'
     : 'Delete this inquiry? You can restore it later from Trash in Settings.';
-  if(!confirm(msg)) return;
-  const ok = await apiRemove('admissions', id);
-  if(!ok) return; // cloud delete failed — record stays (mirrors deleteStudent)
-  DB.admissions = DB.admissions.filter(x=>String(x.id)!==String(id));
-  closeModal(); // no-op when called from a pipeline card; closes the Edit modal when called from there
-  RENDER.admissions(); saveDB(); toast('Inquiry removed');
+  confirmAction('Delete inquiry?', msg, async ()=>{
+    const ok = await apiRemove('admissions', id);
+    if(!ok) return; // cloud delete failed — record stays (mirrors deleteStudent)
+    DB.admissions = DB.admissions.filter(x=>String(x.id)!==String(id));
+    closeModal(); // no-op when called from a pipeline card; closes the Edit modal when called from there
+    RENDER.admissions(); saveDB(); toast('Inquiry removed');
+  });
 }
 async function saveAdmission(){
   const editId = document.getElementById('naEditId').value;
@@ -4521,11 +4561,17 @@ function openAddExam(){
 // exam name and date). Idempotent per exam: the fee record stores the exam
 // id, so re-running never bills the same exam twice. Zero/unset exam fee
 // = no records.
+// v2.8.1 (A): one source of truth for the exam-fee record label. The exam
+// date renders friendly ("15 Dec 2026"), never raw ISO ("2026-12-15").
+function examFeeLabelFor(exam){
+  const d = (exam.date && /^\d{4}-\d{2}-\d{2}$/.test(exam.date)) ? friendlyDate(exam.date) : '';
+  return 'Exam fee — '+exam.name + (d ? ' ('+d+')' : '');
+}
 async function createExamFeeRecords(exam){
   const fs = (DB.feeStructure||[]).find(x=>x.cls===exam.cls) || {};
   const amt = Number(fs.exam)||0;
   if(amt <= 0) return { created:0, failed:0 };
-  const label = 'Exam fee — '+exam.name + (exam.date && exam.date!=='-' ? ' ('+exam.date+')' : '');
+  const label = examFeeLabelFor(exam);
   const dueDate = (exam.date && /^\d{4}-\d{2}-\d{2}$/.test(exam.date)) ? exam.date : todayLocalISO();
   let created = 0, failed = 0;
   for(const s of DB.students){
@@ -4542,7 +4588,25 @@ async function createExamFeeRecords(exam){
 async function saveExam(){
   const name = document.getElementById('exName').value.trim();
   if(!name){toast('Enter exam name');return;}
-  const row = await apiCreate('exams', {name,cls:document.getElementById('exClass').value||'-',date:document.getElementById('exDate').value||'-'});
+  const cls = document.getElementById('exClass').value||'-';
+  const date = document.getElementById('exDate').value||'-';
+  // v2.8.1 (B1): re-saving an identical exam used to create a SECOND
+  // identical exam card — saveExam had no edit path and always created.
+  // Match by name + class + date and update the existing exam in place
+  // instead; a genuinely different exam still creates a new record.
+  // Fee idempotency is preserved: the update keeps the same exam id, and
+  // createExamFeeRecords() skips fee records already stored for that id.
+  const existing = (DB.exams||[]).find(e=>String(e.name||'').trim().toLowerCase()===name.toLowerCase() && String(e.cls)===String(cls) && String(e.date)===String(date));
+  if(existing){
+    const ok = await apiUpdate('exams', existing.id, {name, cls, date});
+    if(!ok) return;
+    Object.assign(existing, {name, cls, date});
+    const feeRes = await createExamFeeRecords(existing);
+    if(feeRes.failed) toast('⚠️ Exam fee could not be added for '+feeRes.failed+' student'+(feeRes.failed===1?'':'s')+' — add it manually.');
+    closeModal(); RENDER.exams(); if(!cloudMode) saveDB(); toast('Exam updated ✓');
+    return;
+  }
+  const row = await apiCreate('exams', {name, cls, date});
   if(!row) return;
   DB.exams.push(row);
   const feeRes = await createExamFeeRecords(row); // v2.8 (A1): exam fee from the class fee structure (one record per Active student, idempotent per exam)
@@ -4605,6 +4669,10 @@ RENDER.timetable = function(forceReload){
 // v2.8 (A2): an empty cell renders BLANK — only a cell whose stored
 // subject is exactly 'Break' shows Break. (New periods and cleared cells
 // now store '' instead of 'Break'; see addTtRow / applyTtCellEdit.)
+// v2.8.1 (C2): legacy stored 'Break' cells (saved before v2.8, with no
+// isBreak flag) now render BLANK — only a cell the user explicitly typed
+// 'Break' into carries isBreak:true. See ttCellIsBreak / applyTtCellEdit.
+function ttCellIsBreak(cell){ return !!cell && cell.subject==='Break' && cell.isBreak===true; }
 function renderTtGridHtml(canEdit){
   return `
     <div class="tt-cell tt-head">Time</div>
@@ -4612,7 +4680,7 @@ function renderTtGridHtml(canEdit){
     ${workingTtGrid.map((row,ri)=>`
       <div class="tt-cell tt-time" ${canEdit?`style="cursor:pointer;" onclick="openEditTtTime(${ri})" title="Click to change this period's time, or remove it"`:''}>${escapeHtml(row.time)}</div>
       ${row.cells.map((cell,ci)=>{
-        if(cell.subject==='Break') return `<div class="tt-cell" style="${canEdit?'cursor:pointer;':''}color:var(--slate-soft);" ${canEdit?`onclick="openEditTtCell(${ri},${ci})"`:''}>Break</div>`;
+        if(ttCellIsBreak(cell)) return `<div class="tt-cell" style="${canEdit?'cursor:pointer;':''}color:var(--slate-soft);" ${canEdit?`onclick="openEditTtCell(${ri},${ci})"`:''}>Break</div>`;
         return `<div class="tt-cell subj" style="${canEdit?'cursor:pointer;':''}" ${canEdit?`onclick="openEditTtCell(${ri},${ci})"`:''}>${escapeHtml(cell.subject||'')}${cell.room?`<small>Room ${escapeHtml(cell.room)}</small>`:''}${cell.teacher?`<small>${escapeHtml(cell.teacher)}</small>`:''}</div>`;
       }).join('')}
     `).join('')}
@@ -4638,11 +4706,11 @@ function printTimetable(){
   const body = `<table style="width:100%;border-collapse:collapse;font-size:12.5px;margin-bottom:18px;">
     <thead><tr style="background:#f4f1e8;"><th style="border:1px solid #ddd;padding:8px 10px;text-align:left;">Time</th>${DB.ttDays.map(d=>`<th style="border:1px solid #ddd;padding:8px 10px;text-align:left;">${escapeHtml(d)}</th>`).join('')}</tr></thead>
     <tbody>${grid.map(row=>`<tr><td style="border:1px solid #ddd;padding:7px 10px;font-weight:700;white-space:nowrap;">${escapeHtml(row.time)}</td>${(row.cells||[]).map(cell=>{
-      if(cell.subject==='Break') return `<td style="border:1px solid #ddd;padding:7px 10px;color:#888;">Break</td>`;
+      if(ttCellIsBreak(cell)) return `<td style="border:1px solid #ddd;padding:7px 10px;color:#888;">Break</td>`;
       return `<td style="border:1px solid #ddd;padding:7px 10px;">${escapeHtml(cell.subject||'')}${cell.teacher?`<br><span style="font-size:11px;color:#777;">${escapeHtml(cell.teacher)}</span>`:''}${cell.room?`<br><span style="font-size:11px;color:#777;">Room ${escapeHtml(cell.room)}</span>`:''}</td>`;
     }).join('')}</tr>`).join('')}</tbody></table>`;
   const html = `<div style="padding:34px;font-family:Arial,sans-serif;color:#222;background:#fff;">${feeDocHeadHTML('Weekly Timetable — Class '+currentTtClass)}${body}
-    <div style="text-align:center;margin-top:26px;font-size:10.5px;color:#aaa;">${escapeHtml(DB.settings.schoolName)} · ${escapeHtml(DB.settings.contact||'')}</div></div>`;
+    <div style="text-align:center;margin-top:26px;font-size:10.5px;color:#aaa;">${escapeHtml(DB.settings.schoolName)}${(DB.settings.contact||'').trim()?' · '+escapeHtml(DB.settings.contact):''}</div></div>`;
   genericPrint(html, 'Weekly Timetable — Class '+currentTtClass);
   toast('Timetable ready to print ✓');
 }
@@ -4666,7 +4734,12 @@ function applyTtCellEdit(ri,ci){
   const subj = document.getElementById('ttSubj').value.trim() || '';
   const room = document.getElementById('ttRoom').value.trim();
   const teacher = document.getElementById('ttTeacher').value.trim();
-  workingTtGrid[ri].cells[ci] = { subject: subj, room: subj==='Break' ? '' : room, teacher: subj==='Break' ? '' : teacher };
+  // v2.8.1 (C2): the explicit-break flag is set ONLY when the user types
+  // 'Break' — legacy stored 'Break' cells have no flag and render blank
+  // (ttCellIsBreak). The flag rides in the cell object, so save/load
+  // round-trips (JSON deep copy in RENDER/saveTimetable) preserve it.
+  const isBreak = subj==='Break';
+  workingTtGrid[ri].cells[ci] = { subject: subj, room: isBreak ? '' : room, teacher: isBreak ? '' : teacher, isBreak: isBreak };
   closeModal();
   refreshTtGrid();
   toast('Cell updated — click "Save Changes" to make it permanent');
@@ -4707,7 +4780,7 @@ function addTtRow(){
   if(ttSaving){ toast('Timetable is saving — please wait a moment before editing.'); return; }
   // v2.8 (A2): a new period starts EMPTY — it used to fill every cell with
   // subject 'Break', so a fresh period printed a row of "Break" cells.
-  workingTtGrid.push({ time:'New Period', cells: DB.ttDays.map(()=>({subject:'',room:'',teacher:''})) });
+  workingTtGrid.push({ time:'New Period', cells: DB.ttDays.map(()=>({subject:'',room:'',teacher:'',isBreak:false})) });
   refreshTtGrid();
   toast('New period added at the bottom — click its time to set it, then Save Changes');
 }
@@ -4722,7 +4795,7 @@ function timetableConflicts(){
       (row.cells||[]).forEach((cell,ci)=>{
         const mine = (myRow.cells||[])[ci];
         if(!mine || !cell.teacher || !mine.teacher) return;
-        if(cell.subject!=='Break' && mine.subject!=='Break' && cell.teacher.toLowerCase()===mine.teacher.toLowerCase()){
+        if(!ttCellIsBreak(cell) && !ttCellIsBreak(mine) && cell.teacher.toLowerCase()===mine.teacher.toLowerCase()){
           problems.push(cell.teacher+' is also teaching Class '+t.cls+' on '+DB.ttDays[ci]+' at '+row.time);
         }
       });
@@ -5188,7 +5261,7 @@ function printFeeChallan(studentId, monthLabel){
       ${!pd.bankAccount && !pd.easypaisa && !pd.jazzcash ? `<div>Pay in cash at the school office, or contact ${escapeHtml(DB.settings.contact||'the school office')} for bank / wallet details. <span style="color:#888;">(Set payment details in Settings → Payment Details to print them here.)</span></div>` : `<div>Or pay in cash at the school office — please keep the receipt.</div>`}
     </div>
     <div style="display:flex;justify-content:space-between;margin-top:44px;font-size:12px;color:#555;"><div style="text-align:center;width:170px;"><div style="border-top:1px solid #999;padding-top:6px;">Issued By (Accounts)</div></div><div style="text-align:center;width:170px;"><div style="border-top:1px solid #999;padding-top:6px;">Principal</div></div></div>
-    <div style="text-align:center;margin-top:26px;font-size:10.5px;color:#aaa;">${escapeHtml(DB.settings.schoolName)} · ${escapeHtml(DB.settings.contact||'')}</div></div>`;
+    <div style="text-align:center;margin-top:26px;font-size:10.5px;color:#aaa;">${escapeHtml(DB.settings.schoolName)}${(DB.settings.contact||'').trim()?' · '+escapeHtml(DB.settings.contact):''}</div></div>`;
   genericPrint(html, 'Fee Challan — '+stu.name+' — '+monthLabel);
   toast('Challan ready to print ✓');
 }
@@ -5225,7 +5298,10 @@ function printBulkChallans(){
   if(parts.length !== included.length){ toast('⚠️ Could not build all challans — nothing printed'); return; }
   const html = parts.map((p,i)=>`<div style="page-break-inside:avoid;break-inside:avoid;${i<parts.length-1?'page-break-after:always;break-after:page;':''}">${p}</div>`).join('');
   genericPrint(html, 'Fee Challans — Class '+cls+' — '+month);
-  toast('Printing '+included.length+' challan'+(included.length===1?'':'s')+' for Class '+cls+' — '+month+(skipped.length?' — '+skipped.length+' student'+(skipped===1?'':'s')+' skipped (nothing due)':'')+' ✓');
+  // v2.8.1 (C4): the toast ALWAYS states both counts. (Was: the skipped
+  // count was omitted when 0, and `skipped===1` compared the ARRAY to 1,
+  // so it always pluralised — "1 students skipped".)
+  toast('Printing '+included.length+' challan'+(included.length===1?'':'s')+' for Class '+cls+' — '+month+' — '+skipped.length+' student'+(skipped.length===1?'':'s')+' skipped (nothing due) ✓');
 }
 function openFeeStructure(cls){
   const fs = (DB.feeStructure||[]).find(x=>x.cls===cls) || {};
@@ -5248,15 +5324,21 @@ function openFeeStructure(cls){
 function saveFeeStructure(cls){
   // v2.3: readNum() parses "6,000" to 6000; text that does not parse stops
   // the save instead of silently storing 0 for a fee.
-  const badFs = ['fsTuition','fsAdmission','fsExam','fsTransport','fsLateFine','fsInstalments'].find(id=>Number.isNaN(readNum(id, 0)));
+  // v2.8.1 (A): the five money heads use readNumOrNull() — a blank field
+  // saves as null (unset), not 0. An explicit 0 used to kill the derived
+  // "(from students)" tuition display (the Fees table only derives when
+  // tuition is null) and made "never set" indistinguishable from "Rs 0".
+  // Instalments is not a money head: blank still means 1 (one record).
+  const badFs = ['fsTuition','fsAdmission','fsExam','fsTransport','fsLateFine'].find(id=>Number.isNaN(readNumOrNull(id)));
   if(badFs){ toast('Enter valid numbers in the fee structure (e.g. 5000)'); return; }
+  if(Number.isNaN(readNum('fsInstalments', 1))){ toast('Enter valid numbers in the fee structure (e.g. 5000)'); return; }
   const rec = {
     cls,
-    tuition: readNum('fsTuition', 0),
-    admission: readNum('fsAdmission', 0),
-    exam: readNum('fsExam', 0),
-    transport: readNum('fsTransport', 0),
-    lateFine: readNum('fsLateFine', 0),
+    tuition: readNumOrNull('fsTuition'),
+    admission: readNumOrNull('fsAdmission'),
+    exam: readNumOrNull('fsExam'),
+    transport: readNumOrNull('fsTransport'),
+    lateFine: readNumOrNull('fsLateFine'),
     instalments: Math.max(1, readNum('fsInstalments', 1))
   };
   DB.feeStructure = DB.feeStructure||[];
@@ -5271,13 +5353,18 @@ function saveFeeStructure(cls){
 // the wording can never drift apart again. The text is sendFeeReminder's
 // exact message, unchanged.
 function feeReminderMessage(s){
+  // v2.8.1 (C5): the greeting omits the parent name cleanly when it is
+  // missing/blank — no "Assalam-o-Alaikum ," dangling comma, no double
+  // space, no "undefined".
+  const parentName = (s.parent||'').trim();
+  const greeting = parentName ? 'Assalam-o-Alaikum '+parentName+',' : 'Assalam-o-Alaikum,';
   // v2.7.1 (Fix 3): the contact sentence is included ONLY when a contact
   // number is set in Settings — a blank contact used to print "contact us
   // at .". The sentence is appended to the same paragraph, so omitting it
   // leaves no dangling period and no double blank line.
   const contact = (DB.settings.contact||'').trim();
   const contactLine = contact ? ` For any questions, feel free to contact us at ${contact}.` : '';
-  return `Assalam-o-Alaikum ${s.parent},\n\nThis is a gentle reminder from *${DB.settings.schoolName}* that ${s.name}'s (Class ${s.cls}-${s.sec}, Roll ${s.roll}) school fee of *${fmt(studentDues(s))}* is currently pending. As a reminder, fees are due by the *1st of every month*.\n\nKindly clear the dues at your earliest convenience.${contactLine}\n\nJazakAllah Khair.`;
+  return `${greeting}\n\nThis is a gentle reminder from *${DB.settings.schoolName}* that ${s.name}'s (Class ${s.cls}-${s.sec}, Roll ${s.roll}) school fee of *${fmt(studentDues(s))}* is currently pending. As a reminder, fees are due by the *1st of every month*.\n\nKindly clear the dues at your earliest convenience.${contactLine}\n\nJazakAllah Khair.`;
 }
 // Opens ONE defaulter's WhatsApp chat with the shared reminder text. Called
 // only from a user tap — remindAllDefaulters (first chat) and remindQueueNext
@@ -5497,6 +5584,53 @@ function billCountsFor(monthLabel){
   const alreadyBilled = universe.filter(s=>hasTuitionBillFor(s.id, monthLabel)).length;
   return { eligible: universe.length, alreadyBilled, billable: universe.length - alreadyBilled };
 }
+// v2.8.1 (A — transport never bills): the v2.8 transport loop inside
+// generateFeeBills already bills per kind, but onGenerateBills returned
+// early whenever nobody was tuition-billable ("10 already had a bill"), so
+// generateFeeBills — and its transport loop — never ran at all. These
+// helpers count what is still due PER KIND, so the button and the
+// auto-generate path run whenever ANY kind is still missing, not only when
+// someone lacks a tuition bill. Guards mirror the transport loop itself
+// (Active, route assigned, class transport fee > 0, joined on/before the
+// month, no transport record for that month yet).
+function transportDueStudentsFor(monthLabel){
+  const target = monthIndexOfLabel(monthLabel);
+  if(!target) return [];
+  const targetKey = target.y*12 + target.mi;
+  return DB.students.filter(s=>{
+    if(s.status !== 'Active') return false;
+    if(!s.transportRoute) return false;
+    const fs = (DB.feeStructure||[]).find(x=>x.cls===s.cls) || {};
+    if((Number(fs.transport)||0) <= 0) return false;
+    if(s.joinDate){
+      const j = monthIndexOfLabel(monthLabelOf(s.joinDate));
+      if(j && (j.y*12 + j.mi) > targetKey) return false;
+    }
+    return !(DB.fees||[]).some(f=>String(f.studentId)===String(s.id) && f.kind==='transport' && f.month==='Transport — '+monthLabel);
+  });
+}
+// How many exam-fee records are still missing for exams dated in this
+// month: exams in the month x Active students of that class without an
+// exam-fee record for that exam. Keyed by examId, exactly like
+// createExamFeeRecords, so a re-run can never duplicate one. A null/unset
+// exam fee (v2.8.1 save fix) counts as 0, i.e. nothing due.
+function examFeesDueCountFor(monthLabel){
+  const target = monthIndexOfLabel(monthLabel);
+  if(!target) return 0;
+  let due = 0;
+  for(const exam of (DB.exams||[])){
+    if(!exam.date || !/^\d{4}-\d{2}-\d{2}$/.test(exam.date)) continue;
+    const k = monthIndexOfLabel(monthLabelOf(exam.date));
+    if(!k || k.y!==target.y || k.mi!==target.mi) continue;
+    const fs = (DB.feeStructure||[]).find(x=>x.cls===exam.cls) || {};
+    if((Number(fs.exam)||0) <= 0) continue;
+    for(const s of DB.students){
+      if(s.status !== 'Active' || s.cls !== exam.cls) continue;
+      if(!(DB.fees||[]).some(f=>String(f.studentId)===String(s.id) && f.kind==='exam-fee' && String(f.examId)===String(exam.id))) due++;
+    }
+  }
+  return due;
+}
 // v2.3.1 (P1-2): one honest wording for every bill-generation path. The
 // old toasts only ever mentioned one half of the outcome — "5 bills
 // generated" when 5 more already existed, or "All active students already
@@ -5514,6 +5648,15 @@ function billGenToastText(created, skipped, failed, monthLabel){
   let text = bits.join(', ') + ' for ' + monthLabel;
   if(failed) text += ' ('+failed+' failed — check your connection and try again)';
   else text += ' ✓';
+  return text;
+}
+// v2.8.1 (A): the per-kind additions to a bill-generation toast, shared by
+// generateFeeBills itself and the quiet auto-generate path (which toasts
+// separately). One helper so the two can never drift apart.
+function billGenKindsToastText(res){
+  let text = '';
+  if(res.transportCreated) text += ' · '+res.transportCreated+' transport charge'+(res.transportCreated===1?'':'s')+' added';
+  if(res.examFeeCreated) text += ' · '+res.examFeeCreated+' exam fee'+(res.examFeeCreated===1?'':'s')+' added';
   return text;
 }
 async function generateFeeBills(monthLabel, opts){
@@ -5594,13 +5737,29 @@ async function generateFeeBills(monthLabel, opts){
       DB.fees.push(row);
       transportCreated++;
     }
+    // v2.8.1 (A): exam fees for this month, per kind — a student who joined
+    // the class after the exam was saved (or whose exam-fee record is
+    // missing for any other reason) still gets it, keyed by examId so a
+    // re-run can never duplicate one. Reuses createExamFeeRecords (the
+    // saveExam path) so there is exactly one exam-fee creation rule. Only
+    // exams dated in this month are covered; month granularity matches the
+    // tuition join-date rule (joined in the month = billed for the month).
+    let examFeeCreated = 0;
+    for(const exam of (DB.exams||[])){
+      if(!exam.date || !/^\d{4}-\d{2}-\d{2}$/.test(exam.date)) continue;
+      const k = monthIndexOfLabel(monthLabelOf(exam.date));
+      if(!k || k.y!==target.y || k.mi!==target.mi) continue;
+      const feeRes = await createExamFeeRecords(exam);
+      examFeeCreated += feeRes.created;
+      failed += feeRes.failed;
+    }
     if(!opts.quiet){
       let toastText = billGenToastText(created, skipped, failed, monthLabel);
-      if(transportCreated) toastText += ' · '+transportCreated+' transport charge'+(transportCreated===1?'':'s')+' added';
+      toastText += billGenKindsToastText({ transportCreated, examFeeCreated });
       toast(toastText);
     }
-    if(created || transportCreated) saveDB();
-    return { created, skipped, failed, transportCreated };
+    if(created || transportCreated || examFeeCreated) saveDB();
+    return { created, skipped, failed, transportCreated, examFeeCreated };
   } finally { billGenRunning = false; }
 }
 async function onGenerateBills(){
@@ -5612,10 +5771,22 @@ async function onGenerateBills(){
   // nobody to bill at all.
   if(billGenRunning){ toast('Bills are already being generated for '+monthLabel+' — please wait a moment.'); return; }
   const counts = billCountsFor(monthLabel);
-  if(!counts.billable){ toast(billGenToastText(0, counts.alreadyBilled, 0, monthLabel)); return; }
+  // v2.8.1 (A): tuition-billable is not the whole story — transport and
+  // exam-fee records are billed per kind, so the button must run whenever
+  // ANY kind is still due, not only when someone lacks a tuition bill.
+  // (Before this, "everyone already has a bill" returned early and the
+  // transport loop inside generateFeeBills never ran at all — the live
+  // v2.8 blocker.)
+  const transportDue = transportDueStudentsFor(monthLabel);
+  const examDue = examFeesDueCountFor(monthLabel);
+  if(!counts.billable && !transportDue.length && !examDue){ toast(billGenToastText(0, counts.alreadyBilled, 0, monthLabel)); return; }
   const todo = billableStudentsFor(monthLabel);
   const total = todo.reduce((a,s)=>a+studentMonthlyFee(s),0);
-  if(!confirm('Generate '+monthLabel+' bills for '+todo.length+' student'+(todo.length===1?'':'s')+' ('+fmt(total)+' total)?\n\nStudents who already have a '+monthLabel+' fee record are skipped — no existing record is changed.')) return;
+  const billBits = [];
+  if(todo.length) billBits.push(todo.length+' tuition bill'+(todo.length===1?'':'s')+' ('+fmt(total)+' total)');
+  if(transportDue.length) billBits.push(transportDue.length+' transport charge'+(transportDue.length===1?'':'s'));
+  if(examDue) billBits.push(examDue+' exam fee'+(examDue===1?'':'s'));
+  if(!confirm('Bill '+monthLabel+' — '+billBits.join(', ')+ '?\n\nStudents who already have a '+monthLabel+' fee record are skipped — no existing record is changed.')) return;
   const res = await generateFeeBills(monthLabel);
   if(res && res.busy) toast('Bills are already being generated for '+monthLabel+' — please wait a moment.');
   RENDER.fees();
@@ -5628,12 +5799,18 @@ async function maybeAutoGenerateBills(){
   // including instalment records ('<month> — Instalment i of N'), which do
   // not carry the bare month label.
   if(!(DB.fees||[]).some(f=>f.month===monthLabel || (f.kind==='instalment' && String(f.month||'').startsWith(monthLabel+' — Instalment ')))) return; // month not started — leave it to the explicit button
-  if(!billableStudentsFor(monthLabel).length) return;
+  // v2.8.1 (A): run whenever ANY kind is still due — tuition, transport or
+  // exam-fee — not only when someone lacks a tuition bill (the old check
+  // skipped a month where tuition was done but transport was still missing).
+  if(!billableStudentsFor(monthLabel).length && !transportDueStudentsFor(monthLabel).length && !examFeesDueCountFor(monthLabel)) return;
   const res = await generateFeeBills(monthLabel, { quiet:true });
-  if(res.created){
+  if(res.created || res.transportCreated || res.examFeeCreated){
     // v2.3.1 (P1-2): same honest counts as the explicit button — the old
     // "missing bills generated" line hid how many already had one.
-    toast(billGenToastText(res.created, res.skipped, res.failed, monthLabel));
+    // v2.8.1 (A): the toast names the per-kind additions too.
+    let text = billGenToastText(res.created, res.skipped, res.failed, monthLabel);
+    text += billGenKindsToastText(res);
+    toast(text);
     RENDER.fees();
   }
 }
@@ -5821,19 +5998,20 @@ async function saveFee(){
   closeModal(); RENDER.fees(); saveDB(); showFeePaymentSuccess(row, stu, amt); // v2.6: success state offers the WhatsApp receipt
 }
 async function deleteFee(id){
-  if(!confirm('Delete this fee record? The amount will be added back to the student\'s outstanding dues.')) return;
-  const f = DB.fees.find(x=>String(x.id)===String(id));
-  if(!f) return;
-  const ok = await apiRemove('fees', id);
-  if(!ok) return; // cloud delete failed — record stays (P1-10)
-  DB.fees = DB.fees.filter(x=>String(x.id)!==String(id));
-  const stu = DB.students.find(s=>String(s.id)===String(f.studentId));
-  if(stu){
-    const newDues = (stu.dues||0) + (Number(f.paid)||0);
-    const ok2 = await apiUpdate('students', stu.id, {dues:newDues});
-    if(ok2) stu.dues = newDues;
-  }
-  RENDER.fees(); saveDB(); toast('Fee record deleted, dues adjusted');
+  confirmAction('Delete fee record?', 'Delete this fee record? The amount will be added back to the student\'s outstanding dues.', async ()=>{
+    const f = DB.fees.find(x=>String(x.id)===String(id));
+    if(!f) return;
+    const ok = await apiRemove('fees', id);
+    if(!ok) return; // cloud delete failed — record stays (P1-10)
+    DB.fees = DB.fees.filter(x=>String(x.id)!==String(id));
+    const stu = DB.students.find(s=>String(s.id)===String(f.studentId));
+    if(stu){
+      const newDues = (stu.dues||0) + (Number(f.paid)||0);
+      const ok2 = await apiUpdate('students', stu.id, {dues:newDues});
+      if(ok2) stu.dues = newDues;
+    }
+    RENDER.fees(); saveDB(); toast('Fee record deleted, dues adjusted');
+  });
 }
 function toWhatsAppNumber(phone){
   let digits = (phone||'').replace(/\D/g,'');
@@ -6253,6 +6431,24 @@ function staffTodaySummaryText(){
 // = present / marked days, exactly like the student register (leave counts
 // as a marked day, not as present). Read-only: marking stays in the
 // "Staff Attendance — Today" panel above.
+// v2.8.1 (C7): approved-leave dates falling inside a month, per staff.
+// Uses parseLeaveDate (strict, PKT-safe) and walks day by day, so a leave
+// spanning a month boundary counts only its days inside that month.
+// Pending/Rejected requests count 0. Invalid dates count 0.
+function approvedLeaveDatesInMonth(staffId, monthKey){
+  const dates = [];
+  (DB.leaves||[]).forEach(l=>{
+    if(String(l.staffId)!==String(staffId)) return;
+    if(l.status !== 'Approved') return;
+    const a = parseLeaveDate(l.fromDate), b = parseLeaveDate(l.toDate);
+    if(!a || !b || b < a) return;
+    for(let d = new Date(a.getTime()); d <= b && dates.length < 366; d.setDate(d.getDate()+1)){
+      const iso = localISODate(d.getFullYear(), d.getMonth(), d.getDate());
+      if(iso.startsWith(monthKey)) dates.push(iso);
+    }
+  });
+  return dates;
+}
 function staffMonthlySummary(monthKey){
   const marks = {}; // staffId -> { date: status }
   (DB.staffAttendance||[]).forEach(r=>{
@@ -6266,6 +6462,11 @@ function staffMonthlySummary(monthKey){
     const days = marks[String(s.id)] || {};
     let p=0, a=0, l=0;
     Object.values(days).forEach(v=>{ if(v==='P') p++; else if(v==='A') a++; else if(v==='L') l++; });
+    // v2.8.1 (C7): approved leave days count in the Leave column. A day
+    // already marked in staffAttendance is never double-counted — if it
+    // was marked 'L' it is already in `l`; if it was marked P/A the mark
+    // stands (leave is informational and never rewrites a mark).
+    approvedLeaveDatesInMonth(s.id, monthKey).forEach(iso=>{ if(!days[iso]) l++; });
     const total = p+a+l;
     return { staff: s, present: p, absent: a, leave: l, marked: total, pct: total ? Math.round(p/total*100) : null };
   });
@@ -6354,7 +6555,14 @@ async function deleteStaff(id){ if(!confirm('Delete this staff member? You can r
 // restore/purge endpoints), trashLabel has a 'payruns' case, and the Trash
 // section lists payruns — so the deleteStaff pattern (confirm → apiRemove
 // → re-render → toast) reuses the existing Trash path, no new mechanism.
-async function deletePayrun(id){ if(!confirm('Delete this pay run? You can restore it later from Trash in Settings.')) return; const ok = await apiRemove('payruns', id); if(!ok) return; DB.payruns = (DB.payruns||[]).filter(p=>String(p.id)!==String(id)); RENDER.staff(); saveDB(); toast('Pay run deleted'); }
+async function deletePayrun(id){
+  confirmAction('Delete pay run?', 'Delete this pay run? You can restore it later from Trash in Settings.', async ()=>{
+    const ok = await apiRemove('payruns', id);
+    if(!ok) return;
+    DB.payruns = (DB.payruns||[]).filter(p=>String(p.id)!==String(id));
+    RENDER.staff(); saveDB(); toast('Pay run deleted');
+  });
+}
 let sfPhotoData = null;
 let editingStaffId = null;
 function openEditStaff(id){
@@ -6528,7 +6736,9 @@ async function recordLibraryFine(loan, book, fine, returnDate){
   const existing = (DB.fees||[]).find(f=>f.kind==='library-fine' && String(f.loanId)===String(loan.id));
   if(existing) return existing;
   const title = book ? book.title : 'Unknown book';
-  const payload = { studentId: loan.studentId, month: 'Library fine — '+title+' (returned '+returnDate+')',
+  // v2.8.1 (A): the return date in the label is friendly ("10 Dec 2026"),
+  // never raw ISO ("2026-12-10"). The stored date/dueDate stay ISO.
+  const payload = { studentId: loan.studentId, month: 'Library fine — '+title+' (returned '+friendlyDate(returnDate)+')',
     amount: fine, paid: 0, date: returnDate, dueDate: returnDate, method: '',
     kind: 'library-fine', loanId: loan.id };
   const row = await apiCreate('fees', payload);
@@ -7788,6 +7998,19 @@ function studentNameById(id){
   const s = (DB.students||[]).find(x=>String(x.id)===String(id));
   return s ? s.name : null;
 }
+// v2.8.1 (C1): names of soft-deleted students, keyed by id, as seen by the
+// Trash panel itself. Cloud mode: loadTrashPanel fills this from the
+// ?deleted=true students group (normal reads exclude soft-deleted rows,
+// so DB.students can never name them). Demo mode: DB.trash below covers it;
+// the cache is filled the same way for both modes.
+let trashStudentNames = {};
+function studentNameByIdIncludingTrash(id){
+  const live = studentNameById(id);
+  if(live) return live;
+  const trashed = (DB.trash||[]).find(t=>t.collection==='students' && t.row && String(t.row.id)===String(id));
+  if(trashed && trashed.row.name) return trashed.row.name;
+  return trashStudentNames[String(id)] || null;
+}
 function staffNameById(id){
   const s = (DB.staff||[]).find(x=>String(x.id)===String(id));
   return s ? s.name : null;
@@ -7807,7 +8030,11 @@ function fmtTrashDate(iso){
 // escaped by the caller via escapeHtml().
 function trashLabel(collection, row){
   // v2.8 (C-ui-fixes-2): unknown student (deleted permanently) reads as 'Deleted student' — never a raw UUID.
-  const stuName = row.studentId ? (studentNameById(row.studentId) || 'Deleted student') : null;
+  // v2.8.1 (C1): a student who is THEMSELVES in Trash (soft-deleted) is
+  // looked up there too — their fee rows show their real name, not
+  // 'Deleted student'. That label is now only the last resort, when the
+  // student record exists nowhere (purged forever).
+  const stuName = row.studentId ? (studentNameByIdIncludingTrash(row.studentId) || 'Deleted student') : null;
   switch(collection){
     case 'students': return (row.name||'—') + (row.roll ? ' (' + row.roll + ')' : '') + (row.cls ? ' · Class ' + row.cls : '');
     case 'staff': return (row.name||'—') + (row.role ? ' · ' + row.role : '') + (row.subject && row.subject !== '—' ? ' · ' + row.subject : '');
@@ -7866,6 +8093,11 @@ async function loadTrashPanel(timeoutMs, run, retried){
   // While nothing has arrived yet the "Loading trash…" placeholder stays.
   // The generation guard still applies: only the newest load may paint.
   const paintGroups = (done)=>{
+    // v2.8.1 (C1): refresh the deleted-student name cache from the groups
+    // collected so far, BEFORE any trashLabel() call renders a row. The
+    // final paint (after every collection resolves) always has the full
+    // students group, so fee rows for soft-deleted students get real names.
+    groups.forEach(g=>{ if(g.endpoint==='students') g.rows.forEach(r=>{ if(r.id && r.name) trashStudentNames[String(r.id)] = r.name; }); });
     const trashEl = document.getElementById('trashList');
     if(!trashEl || run !== trashLoadRun) return;
     if(!groups.length && !done) return; // nothing to show yet — keep the placeholder

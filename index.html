@@ -1721,13 +1721,22 @@ function closeModal(){
 // backend delete itself works fine — this modal uses the app's own
 // openModal/closeModal and only runs the delete on a real Delete tap.
 // Cancel (or the ✕) clears the pending callback and does nothing.
+// v2.8.3 (A): OPTIONAL opts { confirmLabel, confirmClass } for non-delete
+// confirmations (Generate Bills). Both default to the original
+// "Delete"/btn-danger, so every existing delete caller renders and behaves
+// exactly as before; only a caller that passes opts gets a different
+// button. A message containing blank lines keeps its paragraph break
+// (white-space:pre-line is added only then — delete messages have none).
 let _confirmActionCb = null;
-function confirmAction(title, message, onConfirm){
+function confirmAction(title, message, onConfirm, opts){
   _confirmActionCb = (typeof onConfirm === 'function') ? onConfirm : null;
+  const confirmLabel = (opts && opts.confirmLabel) ? opts.confirmLabel : 'Delete';
+  const confirmClass = (opts && opts.confirmClass) ? opts.confirmClass : 'btn-danger';
+  const preLine = String(message || '').includes('\n') ? 'white-space:pre-line;' : '';
   openModal(`
     <div class="modal-head"><h3>${escapeHtml(title)}</h3><button class="close-x" onclick="cancelConfirmAction()" aria-label="Close">✕</button></div>
-    <div class="modal-body"><div style="font-size:13.5px;color:var(--slate-soft);line-height:1.7;">${escapeHtml(message)}</div></div>
-    <div class="modal-foot"><button class="btn btn-ghost" onclick="cancelConfirmAction()">Cancel</button><button class="btn btn-danger" style="width:auto;" onclick="runConfirmAction()">Delete</button></div>
+    <div class="modal-body"><div style="font-size:13.5px;color:var(--slate-soft);line-height:1.7;${preLine}">${escapeHtml(message)}</div></div>
+    <div class="modal-foot"><button class="btn btn-ghost" onclick="cancelConfirmAction()">Cancel</button><button class="btn ${escapeHtml(confirmClass)}" style="width:auto;" onclick="runConfirmAction()">${escapeHtml(confirmLabel)}</button></div>
   `);
 }
 function cancelConfirmAction(){
@@ -5366,7 +5375,7 @@ function openFeeStructure(cls){
         <div class="field"><label>Exam fee (PKR)</label><input type="text" inputmode="decimal" id="fsExam" value="${escapeHtml(fs.exam ?? '')}"></div>
         <div class="field"><label>Transport / month (PKR)</label><input type="text" inputmode="decimal" id="fsTransport" value="${escapeHtml(fs.transport ?? '')}"></div>
         <div class="field"><label>Late fine (PKR, after the 10th)</label><input type="text" inputmode="decimal" id="fsLateFine" value="${escapeHtml(fs.lateFine ?? '')}"></div>
-        <div class="field"><label>Instalments allowed</label><input type="text" inputmode="decimal" id="fsInstalments" value="${escapeHtml(fs.instalments||1)}" min="1" max="12"></div>
+        <div class="field"><label>Instalments allowed</label><input type="text" inputmode="decimal" id="fsInstalments" value="${escapeHtml(fs.instalments ?? '')}" min="1" max="12"></div>
       </div>
       <div style="font-size:12px;color:var(--slate-soft);line-height:1.6;">Saved for the whole school — it syncs to every device in cloud mode (this device only in demo mode). The late fine appears on challans once the due date has passed.</div>
     </div>
@@ -5380,10 +5389,16 @@ function saveFeeStructure(cls){
   // saves as null (unset), not 0. An explicit 0 used to kill the derived
   // "(from students)" tuition display (the Fees table only derives when
   // tuition is null) and made "never set" indistinguishable from "Rs 0".
-  // Instalments is not a money head: blank still means 1 (one record).
+  // v2.8.3 (B): instalments follows the same blank rule — a blank field
+  // saves as null (unset, table shows "—" like the other heads), an
+  // explicit 1 saves as 1. Billing is unchanged: generateFeeBills treats
+  // null as 1 (Math.max(1, Math.floor(Number(fs.instalments)||1))), so an
+  // unset class still bills as a single record. Values below 1 clamp to 1
+  // (the pre-existing Math.max behaviour), never store 0/negative.
   const badFs = ['fsTuition','fsAdmission','fsExam','fsTransport','fsLateFine'].find(id=>Number.isNaN(readNumOrNull(id)));
   if(badFs){ toast('Enter valid numbers in the fee structure (e.g. 5000)'); return; }
-  if(Number.isNaN(readNum('fsInstalments', 1))){ toast('Enter valid numbers in the fee structure (e.g. 5000)'); return; }
+  const instVal = readNumOrNull('fsInstalments');
+  if(Number.isNaN(instVal)){ toast('Enter valid numbers in the fee structure (e.g. 5000)'); return; }
   const rec = {
     cls,
     tuition: readNumOrNull('fsTuition'),
@@ -5391,7 +5406,7 @@ function saveFeeStructure(cls){
     exam: readNumOrNull('fsExam'),
     transport: readNumOrNull('fsTransport'),
     lateFine: readNumOrNull('fsLateFine'),
-    instalments: Math.max(1, readNum('fsInstalments', 1))
+    instalments: instVal===null ? null : Math.max(1, instVal)
   };
   DB.feeStructure = DB.feeStructure||[];
   const i = DB.feeStructure.findIndex(x=>x.cls===cls);
@@ -5885,10 +5900,25 @@ async function onGenerateBills(){
   if(todo.length) billBits.push(todo.length+' tuition bill'+(todo.length===1?'':'s')+' ('+fmt(total)+' total)');
   if(transportDue.length) billBits.push(transportDue.length+' transport charge'+(transportDue.length===1?'':'s'));
   if(examDue) billBits.push(examDue+' exam fee'+(examDue===1?'':'s'));
-  if(!confirm('Bill '+monthLabel+' — '+billBits.join(', ')+ '?\n\nStudents who already have a '+monthLabel+' fee record are skipped — no existing record is changed.')) return;
-  const res = await generateFeeBills(monthLabel);
-  if(res && res.busy) toast('Bills are already being generated for '+monthLabel+' — please wait a moment.');
-  RENDER.fees();
+  // v2.8.3 (A): was native confirm() — silently auto-dismissed by some
+  // cloud test browsers (same artifact as the pre-v2.8.1 deletes), so the
+  // manual button returned with nothing created and no toast (the v2.8.2
+  // live blocker). Use the shared in-app confirmAction modal instead,
+  // with a non-delete label/styling; the message content is unchanged.
+  // Cancel creates nothing; Confirm runs the exact same manual billing
+  // as before — generateFeeBills(monthLabel) with NO deletedFees, so a
+  // deliberate manual run may still resurrect a deleted bill (scoped
+  // design; only the auto path respects explicit deletes). The per-kind
+  // created-count toast (including 0s) comes from generateFeeBills, as
+  // today; the nothing-due path above toasts the same 0s with no modal.
+  confirmAction('Generate Bills?',
+    'Bill '+monthLabel+' — '+billBits.join(', ')+ '?\n\nStudents who already have a '+monthLabel+' fee record are skipped — no existing record is changed.',
+    async ()=>{
+      const res = await generateFeeBills(monthLabel);
+      if(res && res.busy) toast('Bills are already being generated for '+monthLabel+' — please wait a moment.');
+      RENDER.fees();
+    },
+    { confirmLabel: 'Generate Bills', confirmClass: 'btn-primary' });
 }
 let autoBillCheckRunning = false; // v2.8.2 (A2): one auto-check at a time (the deleted-fees fetch below is async)
 async function maybeAutoGenerateBills(){
@@ -6095,8 +6125,17 @@ async function saveFee(){
     const prevPaid = existing.paid, prevDate = existing.date, prevMethod = existing.method;
     existing.paid = newPaid; existing.date = todayLocalISO(); existing.method = method;
     RENDER.fees();
+    // v2.8.3 (C): refresh the modal's balance line + Record button with the
+    // optimistic payment too — the header/row repainted immediately but
+    // #cfBalanceLine kept showing the pre-payment balance until the success
+    // dialog replaced the modal. Partial -> new remaining balance; full ->
+    // "Fully paid ✓" with Record disabled. The typed amount is left as-is;
+    // cfRefreshState's existing over-balance guard disables Record when the
+    // typed amount now exceeds the remaining balance, so the same amount
+    // can never be recorded twice by a second tap.
+    cfRefreshState();
     const ok = await apiUpdate('fees', existing.id, {paid:newPaid, date:todayLocalISO(), method});
-    if(!ok){ existing.paid = prevPaid; existing.date = prevDate; existing.method = prevMethod; RENDER.fees(); return; }
+    if(!ok){ existing.paid = prevPaid; existing.date = prevDate; existing.method = prevMethod; RENDER.fees(); cfRefreshState(); return; }
     RENDER.fees(); saveDB();
     showFeePaymentSuccess(existing, stu, amt); // v2.6: success state offers the WhatsApp receipt
     return;
@@ -6121,12 +6160,39 @@ async function saveFee(){
   const prevDues = stu.dues;
   const newDues = Math.max(0,(stu.dues||0)-amt);
   stu.dues = newDues;
+  // v2.8.3 (C): refresh the balance line before closing (the new record is
+  // fully paid, so it reads "Fully paid ✓") — no stale pre-payment balance
+  // can be seen even for a frame before the success dialog replaces it.
+  cfRefreshState();
   closeModal(); RENDER.fees(); saveDB(); showFeePaymentSuccess(row, stu, amt); // v2.6: success state offers the WhatsApp receipt
   const ok = await apiUpdate('students', stu.id, {dues:newDues});
   if(!ok){ stu.dues = prevDues; RENDER.fees(); }
 }
 async function deleteFee(id){
-  confirmAction('Delete fee record?', 'Delete this fee record? The amount will be added back to the student\'s outstanding dues.', async ()=>{
+  // v2.8.3 (B): the confirm wording must match the record's state. The old
+  // message always said the amount "will be added back to the student's
+  // outstanding dues" — wrong for an unpaid bill (nothing was paid, so
+  // nothing is added back; the unpaid bill itself is removed). Look the
+  // record up BEFORE opening the modal and state the real amounts. Only
+  // the message changes: the delete mechanics below (optimistic removal,
+  // rollback, dues add-back of the paid part only) are untouched, and the
+  // callback still re-looks-up the record before deleting.
+  const rec = (DB.fees||[]).find(x=>String(x.id)===String(id));
+  let deleteMsg;
+  if(!rec){
+    deleteMsg = 'Delete this fee record? The amount will be added back to the student\'s outstanding dues.';
+  } else {
+    const billAmt = Number(rec.amount)||0;
+    const paidAmt = Number(rec.paid)||0;
+    if(paidAmt<=0){
+      deleteMsg = 'Delete this unpaid fee record of '+fmt(billAmt)+'? The bill will be removed and the student\'s outstanding dues will reduce by '+fmt(billAmt)+'. Nothing will be added back to the dues.';
+    } else if(paidAmt>=billAmt){
+      deleteMsg = 'Delete this fee record? The paid amount of '+fmt(paidAmt)+' will be added back to the student\'s outstanding dues.';
+    } else {
+      deleteMsg = 'Delete this fee record? The paid amount of '+fmt(paidAmt)+' will be added back to the student\'s outstanding dues, and the remaining unpaid balance of '+fmt(billAmt-paidAmt)+' will be removed with the bill.';
+    }
+  }
+  confirmAction('Delete fee record?', deleteMsg, async ()=>{
     const f = DB.fees.find(x=>String(x.id)===String(id));
     if(!f) return;
     const stu = DB.students.find(s=>String(s.id)===String(f.studentId));
@@ -7821,6 +7887,14 @@ RENDER.reports = function(){
     return { cls:c, pct: t?Math.round(p/t*100):null, days: [...new Set(Object.keys(map).map(k=>k.split('|')[0]))].length };
   });
   const defaulters = defaultersList(DB.students);
+  // v2.8.3 (C): the Fee Status donut counts STUDENTS (Paid = no dues at all,
+  // Due = any dues outstanding), so its total is the student count. The
+  // Fees page "All" pill counts fee RECORDS, and one student can have
+  // several records — the two totals legitimately differ (live check:
+  // donut 13 students vs Fees All 14 records). Values/semantics unchanged;
+  // the card now says so, with counts in the legend.
+  const feePaidStudents = DB.students.filter(s=>studentDues(s)===0).length;
+  const feeDueStudents = DB.students.filter(s=>studentDues(s)>0).length;
   content().innerHTML = `
   <div class="section-title">Reports &amp; Analytics</div>
   <div class="section-sub">Institution-wide performance at a glance.</div>
@@ -7831,12 +7905,13 @@ RENDER.reports = function(){
       ${barChart(byClass,DB.classes,'var(--ink)')}
     </div>
     <div class="card">
-      <div class="card-head"><h2>Fee Status</h2></div>
+      <div class="card-head"><h2>Fee Status — by student</h2></div>
       <div style="display:flex;justify-content:center;">${donutChart([
-        {label:'Paid',value:DB.students.filter(s=>studentDues(s)===0).length,color:'var(--success)'},
-        {label:'Due',value:DB.students.filter(s=>studentDues(s)>0).length,color:'var(--danger)'}
+        {label:'Paid — '+feePaidStudents+' '+plural(feePaidStudents,'student'),value:feePaidStudents,color:'var(--success)'},
+        {label:'Due — '+feeDueStudents+' '+plural(feeDueStudents,'student'),value:feeDueStudents,color:'var(--danger)'}
       ],140)}</div>
-      <div class="chart-legend" style="justify-content:center;"><span><i style="background:var(--success)"></i>Paid</span><span><i style="background:var(--danger)"></i>Due</span></div>
+      <div class="chart-legend" style="justify-content:center;"><span><i style="background:var(--success)"></i>Paid — ${feePaidStudents} ${plural(feePaidStudents,'student')}</span><span><i style="background:var(--danger)"></i>Due — ${feeDueStudents} ${plural(feeDueStudents,'student')}</span></div>
+      <div style="text-align:center;font-size:11.5px;color:var(--slate-soft);margin-top:4px;">Counts students, not fee records — a student can have several fee records, so this total can differ from Fees → All.</div>
     </div>
   </div>
 

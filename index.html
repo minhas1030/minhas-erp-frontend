@@ -349,10 +349,16 @@ tbody tr:hover{background:#FBF8EF;}
 .menu-btn{display:none;background:none;border:none;color:var(--ink);cursor:pointer;}
 @media(max-width:900px){.menu-btn{display:block;}}
 </style>
-<script src="https://cdnjs.cloudflare.com/ajax/libs/html2canvas/1.4.1/html2canvas.min.js"></script>
-<script src="https://cdnjs.cloudflare.com/ajax/libs/jspdf/2.5.1/jspdf.umd.min.js"></script>
-<script src="https://cdnjs.cloudflare.com/ajax/libs/xlsx/0.18.5/xlsx.full.min.js"></script>
-<script src="https://cdnjs.cloudflare.com/ajax/libs/qrcodejs/1.0.0/qrcode.min.js"></script>
+<!-- v2.8.5 (C4): defer — these four CDN libraries are only used inside
+     user-triggered export/import/print actions, never at boot. Without
+     defer they are parser-blocking in <head>: a slow/stalled CDN left a
+     blank white page (login/splash HTML not even parsed) on reload.
+     Deferred, they download in parallel and run after parsing, so the
+     login/splash shell paints immediately. Do not remove defer. -->
+<script defer src="https://cdnjs.cloudflare.com/ajax/libs/html2canvas/1.4.1/html2canvas.min.js"></script>
+<script defer src="https://cdnjs.cloudflare.com/ajax/libs/jspdf/2.5.1/jspdf.umd.min.js"></script>
+<script defer src="https://cdnjs.cloudflare.com/ajax/libs/xlsx/0.18.5/xlsx.full.min.js"></script>
+<script defer src="https://cdnjs.cloudflare.com/ajax/libs/qrcodejs/1.0.0/qrcode.min.js"></script>
 </head>
 <body>
 
@@ -1411,6 +1417,7 @@ async function doLogin(){
   toast(hadSavedData ? 'Welcome back, '+DB.user.name+' — your data was restored ✓' : 'Welcome, '+DB.user.name+' 👋');
 }
 function doLogout(){
+  clearToast(); // v2.8.5 (B): never carry a toast onto the login page
   cloudMode = false;
   authToken = '';
   cloudSettingsId = null;
@@ -1681,18 +1688,42 @@ function studentDues(s){
 function defaultersList(students){
   return (students||[]).filter(s=>s.status!=='Left' && studentDues(s)>0).sort((a,b)=>studentDues(b)-studentDues(a));
 }
+// v2.8.5 (B): sticky-toast hardening. The 2600ms timer alone was not
+// enough: browsers throttle timers in backgrounded/automated tabs (a
+// 2.6s timeout can fire minutes late), and nothing cleared the toast on
+// logout, so a toast could sit on the login page (#toast lives outside
+// both screens). Now every toast carries a generation + deadline: the
+// timer only hides its own generation, clearToast() invalidates any
+// pending timer, and returning to a visible tab sweeps a toast whose
+// deadline already passed. Duration and overwrite-latest semantics are
+// unchanged; no toast wording anywhere changes.
+let _toastGen = 0;
+let _toastDeadline = 0;
+let _toastVisHooked = false;
 function toast(msg){
   const t=document.getElementById('toast');
   document.getElementById('toastMsg').textContent = msg;
   t.classList.add('show');
+  const gen = ++_toastGen;
+  _toastDeadline = Date.now() + 2600;
   clearTimeout(window._tt);
-  window._tt = setTimeout(()=>t.classList.remove('show'),2600);
+  window._tt = setTimeout(()=>{ if(gen===_toastGen) t.classList.remove('show'); },2600);
+  if(!_toastVisHooked && typeof document.addEventListener==='function'){
+    _toastVisHooked = true;
+    document.addEventListener('visibilitychange', ()=>{
+      if(document.visibilityState==='visible' && _toastDeadline && Date.now()>=_toastDeadline) clearToast();
+    });
+  }
 }
 // v2.5: a toast must never linger into the next module — navigate() clears
 // it immediately instead of letting the 2600ms timer run out mid-module.
+// v2.8.5 (B): also called on logout / showing the login screen, and it
+// invalidates the pending timer so nothing can re-show or strand it.
 function clearToast(){
   const t=document.getElementById('toast');
   if(t) t.classList.remove('show');
+  _toastGen++;
+  _toastDeadline = 0;
   clearTimeout(window._tt);
 }
 function openModal(html){
@@ -1851,6 +1882,19 @@ function feeMonthLabelForDisplay(label){
     const valid = dt.getFullYear()===Number(y) && dt.getMonth()===Number(mo)-1 && dt.getDate()===Number(d);
     return valid ? friendlyDate(m) : m;
   });
+}
+// v2.8.5 (B): render-time display form of a stored YYYY-MM month key
+// (payruns store month as "2026-12"). Display only — the stored value,
+// option values and comparisons keep the raw key. A valid key renders
+// "December 2026"; missing/empty renders "—"; anything else (already
+// friendly, malformed) passes through unchanged so no data is hidden.
+function payMonthLabelForDisplay(month){
+  if(month===null || month===undefined || month==='') return '—';
+  const m = /^(\d{4})-(\d{2})$/.exec(String(month));
+  if(!m) return String(month);
+  const names = ['January','February','March','April','May','June','July','August','September','October','November','December'];
+  const idx = Number(m[2]) - 1;
+  return (idx>=0 && idx<12) ? names[idx]+' '+m[1] : String(month);
 }
 function daysBetween(dateStr){
   const d = new Date(dateStr+'T00:00:00');
@@ -2447,17 +2491,18 @@ async function promoteClass(){
   if(from===to){ toast('From and To classes must be different'); return; }
   const moving = DB.students.filter(s=>s.cls===from && s.status==='Active');
   if(!moving.length){ toast('No active students in Class '+from); return; }
-  if(!confirm('Promote '+moving.length+' '+plural(moving.length,'student')+' from Class '+from+' to Class '+to+'? Dues carry forward.')) return;
-  let okCount = 0;
-  for(const st of moving){
-    const ok = await apiUpdate('students', st.id, {cls: to});
-    if(ok){ st.cls = to; okCount++; }
-  }
-  if(year){ DB.academicYear = year; }
-  saveDB();
-  await saveCloudSettings(); // syncs the new academic year (if any) to every device
-  closeModal(); RENDER.students();
-  toast('Promoted '+okCount+' of '+moving.length+' '+plural(moving.length,'student')+' to Class '+to+(year?' · Session '+year:'')+' ✓');
+  confirmAction('Promote class?', 'Promote '+moving.length+' '+plural(moving.length,'student')+' from Class '+from+' to Class '+to+'? Dues carry forward.', async ()=>{
+    let okCount = 0;
+    for(const st of moving){
+      const ok = await apiUpdate('students', st.id, {cls: to});
+      if(ok){ st.cls = to; okCount++; }
+    }
+    if(year){ DB.academicYear = year; }
+    saveDB();
+    await saveCloudSettings(); // syncs the new academic year (if any) to every device
+    closeModal(); RENDER.students();
+    toast('Promoted '+okCount+' of '+moving.length+' '+plural(moving.length,'student')+' to Class '+to+(year?' · Session '+year:'')+' ✓');
+  }, { confirmLabel: 'Promote Students', confirmClass: 'btn-primary' });
 }
 
 /* ---------------- START EMPTY + SETUP WIZARD (P0-8) ---------------- */
@@ -3784,30 +3829,33 @@ async function submitIssueCertificate(type){
   // accepted.
   if(type==='leaving' && markLeftChecked){
     const stu = DB.students.find(s=>String(s.id)===String(studentId));
-    if(stu && stu.status!=='Left' && confirm('Mark '+stu.name+' as "Left" in the school register?')){
-      if(await markStudentLeftIfConfirmed(studentId, true)){
-        // The snapshot was taken BEFORE the student was marked Left, so
-        // update it to the final state — a later re-print must agree with
-        // the register (v2.4.1).
-        const ok = await apiUpdate('certificates', row.id, {studentStatus:'Left'});
-        if(ok){ row.studentStatus = 'Left'; if(!cloudMode) saveDB(); }
-        RENDER.exams();
-        if(ok) toast('Certificate '+row.certNo+' issued ✓. Student marked as Left.');
-      }
+    if(stu && stu.status!=='Left'){
+      confirmAction('Mark student as Left?', 'Mark '+stu.name+' as "Left" in the school register?', async ()=>{
+        if(await markStudentLeftIfConfirmed(studentId, true)){
+          // The snapshot was taken BEFORE the student was marked Left, so
+          // update it to the final state — a later re-print must agree with
+          // the register (v2.4.1).
+          const ok = await apiUpdate('certificates', row.id, {studentStatus:'Left'});
+          if(ok){ row.studentStatus = 'Left'; if(!cloudMode) saveDB(); }
+          RENDER.exams();
+          if(ok) toast('Certificate '+row.certNo+' issued ✓. Student marked as Left.');
+        }
+      }, { confirmLabel: 'Mark as Left', confirmClass: 'btn-primary' });
     }
   }
 }
 async function deleteCertificate(certId){
   const cert = (DB.certificates||[]).find(c=>String(c.id)===String(certId));
   if(!cert) return;
-  if(!confirm('Delete certificate '+cert.certNo+' ('+cert.studentName+' — '+certTypeLabel(cert.type)+')? It can be restored from Settings → Trash & Activity.')) return;
-  const ok = await apiRemove('certificates', certId);
-  if(ok){
-    DB.certificates = DB.certificates.filter(c=>String(c.id)!==String(certId));
-    if(!cloudMode) saveDB();
-    RENDER.exams();
-    toast('Certificate deleted — it can be restored from Trash ✓');
-  }
+  confirmAction('Delete certificate?', 'Delete certificate '+cert.certNo+' ('+cert.studentName+' — '+certTypeLabel(cert.type)+')? It can be restored from Settings → Trash & Activity.', async ()=>{
+    const ok = await apiRemove('certificates', certId);
+    if(ok){
+      DB.certificates = DB.certificates.filter(c=>String(c.id)!==String(certId));
+      if(!cloudMode) saveDB();
+      RENDER.exams();
+      toast('Certificate deleted — it can be restored from Trash ✓');
+    }
+  });
 }
 // One row of the issued-certificates list. canManage=false (Parents)
 // hides the Delete button; Re-print is always available.
@@ -4836,11 +4884,12 @@ function applyTtTimeEdit(ri){
 }
 function deleteTtRow(ri){
   if(ttSaving){ toast('Timetable is saving — please wait a moment before editing.'); return; }
-  if(!confirm('Remove this period from the timetable?')) return;
-  workingTtGrid.splice(ri,1);
-  closeModal();
-  refreshTtGrid();
-  toast('Period removed — click "Save Changes" to make it permanent');
+  confirmAction('Remove period?', 'Remove this period from the timetable?', ()=>{
+    workingTtGrid.splice(ri,1);
+    closeModal();
+    refreshTtGrid();
+    toast('Period removed — click "Save Changes" to make it permanent');
+  }, { confirmLabel: 'Remove period', confirmClass: 'btn-primary' });
 }
 function addTtRow(){
   if(ttSaving){ toast('Timetable is saving — please wait a moment before editing.'); return; }
@@ -4876,7 +4925,15 @@ async function saveTimetable(){
   // rows for one class) and a reload before the toast lost the period.
   if(ttSaving){ toast('Timetable is already saving — please wait…'); return; }
   const conflicts = timetableConflicts();
-  if(conflicts.length && !confirm('Possible timetable clash:\n\n'+conflicts.join('\n')+'\n\nSave anyway?')) return;
+  if(conflicts.length){
+    confirmAction('Possible timetable clash?', 'Possible timetable clash:\n\n'+conflicts.join('\n')+'\n\nSave anyway?', async ()=>{
+      await saveTimetableAfterClashCheck();
+    }, { confirmLabel: 'Save anyway', confirmClass: 'btn-primary' });
+    return;
+  }
+  await saveTimetableAfterClashCheck();
+}
+async function saveTimetableAfterClashCheck(){
   // Snapshot what is being saved NOW: the class switch and the grid are
   // live objects and the write is async — reading them after the await
   // would save whatever the user changed mid-save (or the wrong class).
@@ -5562,7 +5619,11 @@ async function saveExpense(){
   DB.expenses.push(row);
   closeModal(); RENDER.fees(); if(!cloudMode) saveDB(); toast('Expense recorded ✓');
 }
-async function deleteExpense(id){ if(!confirm('Delete this expense?')) return; await apiRemove('expenses', id); DB.expenses = DB.expenses.filter(e=>String(e.id)!==String(id)); RENDER.fees(); if(!cloudMode) saveDB(); toast('Expense removed'); }
+async function deleteExpense(id){
+  confirmAction('Delete expense?', 'Delete this expense?', async ()=>{
+    await apiRemove('expenses', id); DB.expenses = DB.expenses.filter(e=>String(e.id)!==String(id)); RENDER.fees(); if(!cloudMode) saveDB(); toast('Expense removed');
+  });
+}
 
 function openAddRegistration(){
   openModal(`
@@ -5591,7 +5652,11 @@ async function saveRegistration(){
   DB.registrations.push(row);
   closeModal(); RENDER.fees(); if(!cloudMode) saveDB(); toast('Registration fee recorded ✓');
 }
-async function deleteRegistration(id){ if(!confirm('Delete this registration fee record?')) return; await apiRemove('registrations', id); DB.registrations = DB.registrations.filter(r=>String(r.id)!==String(id)); RENDER.fees(); if(!cloudMode) saveDB(); toast('Registration record removed'); }
+async function deleteRegistration(id){
+  confirmAction('Delete registration record?', 'Delete this registration fee record?', async ()=>{
+    await apiRemove('registrations', id); DB.registrations = DB.registrations.filter(r=>String(r.id)!==String(id)); RENDER.fees(); if(!cloudMode) saveDB(); toast('Registration record removed');
+  });
+}
 
 /* ---------------- MONTHLY FEE BILLING (v2.3, P0-1 fix) ----------------
    The bug: a student only existed in fee terms once a payment was recorded,
@@ -6366,7 +6431,11 @@ async function saveMaterialCharge(){
   DB.materialCharges.push(row);
   closeModal(); RENDER.fees(); if(!cloudMode) saveDB(); toast('Material charge recorded ✓');
 }
-async function deleteMaterialCharge(id){ if(!confirm('Delete this material charge record?')) return; await apiRemove('materialCharges', id); DB.materialCharges = DB.materialCharges.filter(m=>String(m.id)!==String(id)); RENDER.fees(); if(!cloudMode) saveDB(); toast('Material charge removed'); }
+async function deleteMaterialCharge(id){
+  confirmAction('Delete material charge?', 'Delete this material charge record?', async ()=>{
+    await apiRemove('materialCharges', id); DB.materialCharges = DB.materialCharges.filter(m=>String(m.id)!==String(id)); RENDER.fees(); if(!cloudMode) saveDB(); toast('Material charge removed');
+  });
+}
 
 let payMonth = new Date().toISOString().slice(0,7);
 let staffAttMonth = todayLocalISO().slice(0,7); // v2.8 (B2): month shown in the Monthly Staff Attendance table — defaults to the current month
@@ -6453,7 +6522,7 @@ RENDER.staff = function(){
     <tbody>
       ${(DB.payruns||[]).slice().sort((a,b)=>a.month<b.month?1:-1).slice(0,24).map(p=>{
         const st = DB.staff.find(x=>String(x.id)===String(p.staffId));
-        return `<tr><td>${escapeHtml(p.month)}</td><td>${st?escapeHtml(st.name):'Unknown'}</td><td class="tabular">${fmt(p.basic)}</td><td class="tabular">${fmt(p.allowances)}</td><td class="tabular">${fmt(p.deductions)}</td><td class="tabular" style="font-weight:700;">${fmt(p.net)}</td><td class="tabular">${friendlyDate(p.paidDate)}</td><td style="white-space:nowrap;"><button class="icon-btn" aria-label="Delete pay run" title="Delete pay run" onclick="deletePayrun('${p.id}')">${icon('trash')}</button></td></tr>`;
+        return `<tr><td>${escapeHtml(payMonthLabelForDisplay(p.month))}</td><td>${st?escapeHtml(st.name):'Unknown'}</td><td class="tabular">${fmt(p.basic)}</td><td class="tabular">${fmt(p.allowances)}</td><td class="tabular">${fmt(p.deductions)}</td><td class="tabular" style="font-weight:700;">${fmt(p.net)}</td><td class="tabular">${friendlyDate(p.paidDate)}</td><td style="white-space:nowrap;"><button class="icon-btn" aria-label="Delete pay run" title="Delete pay run" onclick="deletePayrun('${p.id}')">${icon('trash')}</button></td></tr>`;
       }).join('') || '<tr><td colspan="8" style="text-align:center;padding:20px;color:var(--slate-soft);">No salary payments recorded yet.</td></tr>'}
     </tbody>
   </table></div>
@@ -6665,7 +6734,7 @@ async function markSalaryPaid(id){
   DB.payruns.push(row);
   saveDB();
   RENDER.staff();
-  toast('Salary marked paid for '+s.name+' ('+payMonth+') ✓');
+  toast('Salary marked paid for '+s.name+' ('+payMonthLabelForDisplay(payMonth)+') ✓');
 }
 let staffAttState = {};
 let staffAttMarked = {}; // v2.4.1: ids with a SAVED staff mark for today (or one tapped this session) — the P/A/L highlight reflects ONLY these, never the 'P' default
@@ -6806,7 +6875,11 @@ function sendPayslipWhatsApp(id, month){
   if(!number){ toast('⚠️ No valid phone number for '+s.name+' — add one in the staff record first.'); return; }
   window.open('https://wa.me/'+number+'?text='+encodeURIComponent(payslipWhatsAppText(pr, s, monthName)), '_blank');
 }
-async function deleteStaff(id){ if(!confirm('Delete this staff member? You can restore them later from Trash in Settings.')) return; const ok = await apiRemove('staff', id); if(!ok) return; DB.staff = DB.staff.filter(s=>String(s.id)!==String(id)); RENDER.staff(); saveDB(); toast('Staff record removed'); }
+async function deleteStaff(id){
+  confirmAction('Delete staff member?', 'Delete this staff member? You can restore them later from Trash in Settings.', async ()=>{
+    const ok = await apiRemove('staff', id); if(!ok) return; DB.staff = DB.staff.filter(s=>String(s.id)!==String(id)); RENDER.staff(); saveDB(); toast('Staff record removed');
+  });
+}
 // v2.8 (A7): delete a monthly pay run. Backend verified: generic
 // crud('payruns') in server.js supports DELETE (soft delete → Trash, with
 // restore/purge endpoints), trashLabel has a 'payruns' case, and the Trash
@@ -7030,11 +7103,12 @@ async function returnBook(loanId){
 async function deleteBook(id){
   const active = (DB.bookloans||[]).some(l=>String(l.bookId)===String(id) && !l.returnDate);
   if(active){ toast('⚠️ This book has copies still issued — return them first.'); return; }
-  if(!confirm('Delete this book from the catalogue?')) return;
-  const ok = await apiRemove('library', id);
-  if(!ok) return;
-  DB.library = DB.library.filter(b=>String(b.id)!==String(id));
-  RENDER.library(); saveDB(); toast('Book removed');
+  confirmAction('Delete book?', 'Delete this book from the catalogue?', async ()=>{
+    const ok = await apiRemove('library', id);
+    if(!ok) return;
+    DB.library = DB.library.filter(b=>String(b.id)!==String(id));
+    RENDER.library(); saveDB(); toast('Book removed');
+  });
 }
 function openAddBook(id){
   // v2.3.1: the same form edits an existing book — prefilled like the
@@ -7154,18 +7228,19 @@ async function saveRoute(){
   closeModal(); RENDER.transport(); if(!cloudMode) saveDB(); toast('Route added ✓');
 }
 async function deleteRoute(id){
-  if(!confirm('Delete this transport route?')) return;
-  const removed = await apiRemove('transport', id);
-  if(!removed) return; // cloud delete failed — route (and assignments) stay
-  DB.transport = DB.transport.filter(t=>String(t.id)!==String(id));
-  // Clear the route from any students assigned to it, via the normal update
-  // path, so no student is left pointing at a deleted route.
-  const affected = DB.students.filter(s=>String(s.transportRoute)===String(id));
-  for(const s of affected){
-    const ok = await apiUpdate('students', s.id, {transportRoute: null});
-    if(ok) s.transportRoute = null;
-  }
-  RENDER.transport(); if(!cloudMode) saveDB(); toast('Route removed');
+  confirmAction('Delete transport route?', 'Delete this transport route?', async ()=>{
+    const removed = await apiRemove('transport', id);
+    if(!removed) return; // cloud delete failed — route (and assignments) stay
+    DB.transport = DB.transport.filter(t=>String(t.id)!==String(id));
+    // Clear the route from any students assigned to it, via the normal update
+    // path, so no student is left pointing at a deleted route.
+    const affected = DB.students.filter(s=>String(s.transportRoute)===String(id));
+    for(const s of affected){
+      const ok = await apiUpdate('students', s.id, {transportRoute: null});
+      if(ok) s.transportRoute = null;
+    }
+    RENDER.transport(); if(!cloudMode) saveDB(); toast('Route removed');
+  });
 }
 
 /* ---------------- HOMEWORK ---------------- */
@@ -7272,7 +7347,11 @@ async function saveHomework(){
   DB.homework.push(row);
   closeModal(); RENDER.homework(); if(!cloudMode) saveDB(); toast('Homework assigned ✓');
 }
-async function deleteHomework(id){ if(!confirm('Delete this homework?')) return; await apiRemove('homework', id); DB.homework = DB.homework.filter(h=>String(h.id)!==String(id)); RENDER.homework(); if(!cloudMode) saveDB(); toast('Homework removed'); }
+async function deleteHomework(id){
+  confirmAction('Delete homework?', 'Delete this homework?', async ()=>{
+    await apiRemove('homework', id); DB.homework = DB.homework.filter(h=>String(h.id)!==String(id)); RENDER.homework(); if(!cloudMode) saveDB(); toast('Homework removed');
+  });
+}
 
 function hwBuildLetterheadHTML(h){
   const set = DB.settings;
@@ -7628,10 +7707,11 @@ async function saveEvent(){
   }
 }
 async function deleteEvent(id){
-  if(!confirm('Delete this event?')) return;
-  await apiRemove('events', id);
-  DB.events = DB.events.filter(e=>String(e.id)!==String(id));
-  RENDER.events(); if(!cloudMode) saveDB(); toast('Event removed');
+  confirmAction('Delete event?', 'Delete this event?', async ()=>{
+    await apiRemove('events', id);
+    DB.events = DB.events.filter(e=>String(e.id)!==String(id));
+    RENDER.events(); if(!cloudMode) saveDB(); toast('Event removed');
+  });
 }
 function eventDownloadPDF(id){
   const e = DB.events.find(x=>String(x.id)===String(id));
@@ -7675,7 +7755,11 @@ RENDER.complaints = function(){
   `;
 };
 async function resolveComplaint(id){ const c=DB.complaints.find(x=>String(x.id)===String(id)); c.status='Resolved'; await apiUpdate('complaints', c.id, {status:'Resolved'}); RENDER.complaints(); if(!cloudMode) saveDB(); toast('Marked as resolved ✓'); }
-async function deleteComplaint(id){ if(!confirm('Delete this complaint?')) return; await apiRemove('complaints', id); DB.complaints = DB.complaints.filter(c=>String(c.id)!==String(id)); RENDER.complaints(); if(!cloudMode) saveDB(); toast('Complaint deleted'); }
+async function deleteComplaint(id){
+  confirmAction('Delete complaint?', 'Delete this complaint?', async ()=>{
+    await apiRemove('complaints', id); DB.complaints = DB.complaints.filter(c=>String(c.id)!==String(id)); RENDER.complaints(); if(!cloudMode) saveDB(); toast('Complaint deleted');
+  });
+}
 function openReplyComplaint(id){
   const c = DB.complaints.find(x=>String(x.id)===String(id));
   openModal(`
@@ -7831,10 +7915,11 @@ async function saveNotice(){
   }
 }
 async function deleteNotice(id){
-  if(!confirm('Delete this notice?')) return;
-  await apiRemove('notices', id);
-  DB.notices = DB.notices.filter(n=>String(n.id)!==String(id));
-  RENDER.notices(); if(!cloudMode) saveDB(); toast('Notice removed');
+  confirmAction('Delete notice?', 'Delete this notice?', async ()=>{
+    await apiRemove('notices', id);
+    DB.notices = DB.notices.filter(n=>String(n.id)!==String(id));
+    RENDER.notices(); if(!cloudMode) saveDB(); toast('Notice removed');
+  });
 }
 function noticePrint(id){
   const n = DB.notices.find(x=>String(x.id)===String(id));
@@ -8313,7 +8398,7 @@ function trashLabel(collection, row){
     case 'events': return (row.title||'—') + (row.date ? ' · ' + friendlyDateOrRaw(row.date) : '') + (row.type ? ' · ' + row.type : '');
     case 'library': return (row.title||'—') + (row.author ? ' — ' + row.author : '');
     case 'transport': return (row.route||'—') + (row.driver ? ' · ' + row.driver : '');
-    case 'payruns': return (row.staffId ? (staffNameById(row.staffId) || 'Staff #' + row.staffId) : 'Payrun') + (row.month ? ' · ' + row.month : '') + (row.net != null ? ' · ' + fmt(row.net) : '');
+    case 'payruns': return (row.staffId ? (staffNameById(row.staffId) || 'Staff #' + row.staffId) : 'Payrun') + (row.month ? ' · ' + payMonthLabelForDisplay(row.month) : '') + (row.net != null ? ' · ' + fmt(row.net) : '');
     case 'bookloans': return (stuName || 'Loan') + (row.bookId ? ' · ' + (bookTitleById(row.bookId) || 'Book #' + row.bookId) : '') + (row.dueDate ? ' · due ' + friendlyDateOrRaw(row.dueDate) : '');
     case 'expenses': return (row.title||'—') + (row.amount != null ? ' · ' + fmt(row.amount) : '') + (row.date ? ' · ' + friendlyDateOrRaw(row.date) : '');
     case 'registrations': return (stuName || 'Registration') + (row.amount != null ? ' · ' + fmt(row.amount) : '') + (row.date ? ' · ' + friendlyDateOrRaw(row.date) : '');
@@ -8478,42 +8563,44 @@ async function loadActivityPanel(timeoutMs, run){
   }
 }
 async function trashRestore(collection, id){
-  if(!confirm('Restore this record? It will appear again in its section.')) return;
-  if(cloudMode){
-    let row = null;
-    try{ row = await apiFetch('/'+collection+'/'+id+'/restore', { method:'POST' }); }
-    catch(e){ toast('⚠️ Restore failed: ' + e.message); return; }
-    // Put the restored row back into the local list so it shows immediately
-    // without waiting for the next login.
-    if(row && row.id){
+  confirmAction('Restore record?', 'Restore this record? It will appear again in its section.', async ()=>{
+    if(cloudMode){
+      let row = null;
+      try{ row = await apiFetch('/'+collection+'/'+id+'/restore', { method:'POST' }); }
+      catch(e){ toast('⚠️ Restore failed: ' + e.message); return; }
+      // Put the restored row back into the local list so it shows immediately
+      // without waiting for the next login.
+      if(row && row.id){
+        const key = dbKeyForCollection(collection);
+        if(Array.isArray(DB[key]) && !DB[key].some(r=>String(r.id)===String(row.id))) DB[key].push(row);
+      }
+    }else{
+      if(!Array.isArray(DB.trash)) DB.trash = [];
+      const i = DB.trash.findIndex(t=>t.collection===collection && String(t.row.id)===String(id));
+      if(i < 0){ toast('⚠️ That record is no longer in the trash.'); return; }
+      const entry = DB.trash.splice(i, 1)[0];
       const key = dbKeyForCollection(collection);
-      if(Array.isArray(DB[key]) && !DB[key].some(r=>String(r.id)===String(row.id))) DB[key].push(row);
+      if(!Array.isArray(DB[key])) DB[key] = [];
+      DB[key].push(entry.row);
+      saveDB();
     }
-  }else{
-    if(!Array.isArray(DB.trash)) DB.trash = [];
-    const i = DB.trash.findIndex(t=>t.collection===collection && String(t.row.id)===String(id));
-    if(i < 0){ toast('⚠️ That record is no longer in the trash.'); return; }
-    const entry = DB.trash.splice(i, 1)[0];
-    const key = dbKeyForCollection(collection);
-    if(!Array.isArray(DB[key])) DB[key] = [];
-    DB[key].push(entry.row);
-    saveDB();
-  }
-  toast('Record restored ✓');
-  loadTrashAndActivity();
+    toast('Record restored ✓');
+    loadTrashAndActivity();
+  }, { confirmLabel: 'Restore', confirmClass: 'btn-primary' });
 }
 async function trashPurge(collection, id){
-  if(!confirm('Delete this record FOREVER? This cannot be undone — the record will be permanently removed from the database.')) return;
-  if(cloudMode){
-    try{ await apiFetch('/'+collection+'/'+id+'/purge', { method:'POST' }); }
-    catch(e){ toast('⚠️ Delete failed: ' + e.message); return; }
-  }else{
-    if(!Array.isArray(DB.trash)) DB.trash = [];
-    DB.trash = DB.trash.filter(t=>!(t.collection===collection && String(t.row.id)===String(id)));
-    saveDB();
-  }
-  toast('Record permanently deleted');
-  loadTrashAndActivity();
+  confirmAction('Delete record forever?', 'Delete this record FOREVER? This cannot be undone — the record will be permanently removed from the database.', async ()=>{
+    if(cloudMode){
+      try{ await apiFetch('/'+collection+'/'+id+'/purge', { method:'POST' }); }
+      catch(e){ toast('⚠️ Delete failed: ' + e.message); return; }
+    }else{
+      if(!Array.isArray(DB.trash)) DB.trash = [];
+      DB.trash = DB.trash.filter(t=>!(t.collection===collection && String(t.row.id)===String(id)));
+      saveDB();
+    }
+    toast('Record permanently deleted');
+    loadTrashAndActivity();
+  }, { confirmLabel: 'Delete forever', confirmClass: 'btn-danger' });
 }
 function openAddTeamMember(){
   openModal(`
@@ -8677,10 +8764,11 @@ function renameClassPrompt(oldName){
 }
 function removeClass(name){
   if(DB.students.some(s=>s.cls===name)){ toast('⚠️ Class '+name+' still has students — move or delete them first.'); return; }
-  if(!confirm('Remove Class '+name+'?')) return;
-  DB.classes = DB.classes.filter(c=>c!==name);
-  saveDB(); RENDER.settings();
-  saveCloudSettings().then(ok=>{ if(ok) toast('Class '+name+' removed'); });
+  confirmAction('Remove class?', 'Remove Class '+name+'?', ()=>{
+    DB.classes = DB.classes.filter(c=>c!==name);
+    saveDB(); RENDER.settings();
+    saveCloudSettings().then(ok=>{ if(ok) toast('Class '+name+' removed'); });
+  }, { confirmLabel: 'Remove class', confirmClass: 'btn-primary' });
 }
 function addSection(){
   const name = document.getElementById('newSectionName').value.trim().toUpperCase();
@@ -8693,10 +8781,11 @@ function addSection(){
 function removeSection(name){
   if(DB.sections.length<=1){ toast('A school needs at least one section'); return; }
   if(DB.students.some(s=>s.sec===name)){ toast('⚠️ Section '+name+' still has students — move them first.'); return; }
-  if(!confirm('Remove Section '+name+'?')) return;
-  DB.sections = DB.sections.filter(x=>x!==name);
-  saveDB(); RENDER.settings();
-  saveCloudSettings().then(ok=>{ if(ok) toast('Section '+name+' removed'); });
+  confirmAction('Remove section?', 'Remove Section '+name+'?', ()=>{
+    DB.sections = DB.sections.filter(x=>x!==name);
+    saveDB(); RENDER.settings();
+    saveCloudSettings().then(ok=>{ if(ok) toast('Section '+name+' removed'); });
+  }, { confirmLabel: 'Remove section', confirmClass: 'btn-primary' });
 }
 async function saveSettings(){
   DB.settings.schoolName = document.getElementById('stName').value || DB.settings.schoolName;
@@ -8919,6 +9008,7 @@ function hideSessionSplash(){
   if(sp) sp.style.display = 'none';
 }
 function showLoginScreen(){
+  clearToast(); // v2.8.5 (B): no app toast survives onto the login page
   hideSessionSplash();
   const ls = document.getElementById('login-screen');
   if(ls) ls.style.display = 'grid';

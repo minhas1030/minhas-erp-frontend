@@ -2405,10 +2405,15 @@ async function saveStudentInner(){
   // async auto-generate that only runs after the Fees page first paints —
   // that first paint showed a stale Outstanding header missing the new
   // student's bill until the background run finished or the page reloaded.
-  await maybeAutoGenerateBills();
+  // v2.8.4 (A1): deferToast — toast() is a single element that each call
+  // overwrites, so the auto-billing counts toast fired here was replaced
+  // moments later by the 'Student added' toast below and never readable.
+  // Take the counts text back instead and show ONE combined toast; when
+  // nothing was created the text is null and the plain toast is unchanged.
+  const autoBillText = await maybeAutoGenerateBills({ deferToast:true });
   closeModal(); RENDER.students(); saveDB();
   await saveCloudSettings(); // syncs the new rollCounter so the next roll number is unique on every device
-  toast('Student added successfully ✓');
+  toast(autoBillText ? 'Student added successfully ✓ — '+autoBillText : 'Student added successfully ✓');
 }
 async function deleteStudent(id){
   confirmAction('Delete student?', 'Delete this student? You can restore them later from Trash in Settings. Their fee history stays linked to the deleted record id.', async ()=>{
@@ -5921,30 +5926,36 @@ async function onGenerateBills(){
     { confirmLabel: 'Generate Bills', confirmClass: 'btn-primary' });
 }
 let autoBillCheckRunning = false; // v2.8.2 (A2): one auto-check at a time (the deleted-fees fetch below is async)
-async function maybeAutoGenerateBills(){
-  if(!['Admin','Accountant'].includes(DB.user.role)) return;
-  if(billGenRunning || autoBillCheckRunning) return;
+async function maybeAutoGenerateBills(opts){
+  // v2.8.4 (A1): opts.deferToast — return the per-kind counts text to the
+  // caller instead of toasting it (enrolment combines it into its own
+  // success toast; see saveStudentInner). Returns null whenever nothing
+  // was created / the run was skipped, so callers show no counts then.
+  // Without opts (the Fees-page fallback) behaviour is exactly as before.
+  opts = opts || {};
+  if(!['Admin','Accountant'].includes(DB.user.role)) return null;
+  if(billGenRunning || autoBillCheckRunning) return null;
   const monthLabel = new Date().toLocaleDateString('en-GB',{month:'long',year:'numeric'});
   // v2.8 (A1): a month counts as started when any fee record exists for it,
   // including instalment records ('<month> — Instalment i of N'), which do
   // not carry the bare month label.
-  if(!(DB.fees||[]).some(f=>f.month===monthLabel || (f.kind==='instalment' && String(f.month||'').startsWith(monthLabel+' — Instalment ')))) return; // month not started — leave it to the explicit button
+  if(!(DB.fees||[]).some(f=>f.month===monthLabel || (f.kind==='instalment' && String(f.month||'').startsWith(monthLabel+' — Instalment ')))) return null; // month not started — leave it to the explicit button
   // v2.8.2 (A2): an explicit delete must be respected — a current-month
   // bill the school deleted must not silently reappear on the next Fees
   // load (and pile up duplicate Trash copies). Load the soft-deleted fee
   // records first; if that fails in cloud mode, skip auto-generation for
   // this load entirely (fail closed — see deletedFeeRecordsForAutoBill).
-  if(!billableStudentsFor(monthLabel).length && !transportDueStudentsFor(monthLabel).length && !examFeesDueCountFor(monthLabel)) return; // nothing due even before deleted-record filtering — no fetch needed
+  if(!billableStudentsFor(monthLabel).length && !transportDueStudentsFor(monthLabel).length && !examFeesDueCountFor(monthLabel)) return null; // nothing due even before deleted-record filtering — no fetch needed
   autoBillCheckRunning = true;
   let deletedFees;
   try{ deletedFees = await deletedFeeRecordsForAutoBill(); }
   finally{ autoBillCheckRunning = false; }
-  if(deletedFees===null) return;
+  if(deletedFees===null) return null;
   // v2.8.1 (A): run whenever ANY kind is still due — tuition, transport or
   // exam-fee — not only when someone lacks a tuition bill (the old check
   // skipped a month where tuition was done but transport was still missing).
   // v2.8.2 (A2): "due" excludes anything with a soft-deleted record.
-  if(!billableStudentsFor(monthLabel, deletedFees).length && !transportDueStudentsFor(monthLabel, deletedFees).length && !examFeesDueCountFor(monthLabel, deletedFees)) return;
+  if(!billableStudentsFor(monthLabel, deletedFees).length && !transportDueStudentsFor(monthLabel, deletedFees).length && !examFeesDueCountFor(monthLabel, deletedFees)) return null;
   const res = await generateFeeBills(monthLabel, { quiet:true, deletedFees });
   if(res.created || res.transportCreated || res.examFeeCreated){
     // v2.3.1 (P1-2): same honest counts as the explicit button — the old
@@ -5952,13 +5963,15 @@ async function maybeAutoGenerateBills(){
     // v2.8.1 (A): the toast names the per-kind additions too.
     let text = billGenToastText(res.created, res.skipped, res.failed, monthLabel);
     text += billGenKindsToastText(res);
-    toast(text);
+    if(!opts.deferToast) toast(text);
     // v2.8.2 (C): repaint only when the Fees page is actually showing —
     // this async run can finish after the user has moved to another module
     // (or right after an enrolment, before the Students render), and an
     // unconditional RENDER.fees() would paint Fees over that module.
     if(currentView==='fees') RENDER.fees();
+    return text;
   }
+  return null;
 }
 function feeMonthOptions(){
   const names = ['January','February','March','April','May','June','July','August','September','October','November','December'];
@@ -6077,7 +6090,14 @@ function cfBalanceFor(s, month){
 // student, month or typed amount changes. Fully paid → "Fully paid ✓" and
 // the button is disabled; Rs 0 / blank / over-balance amounts also disable
 // it upfront (saveFee still refuses them as the backstop).
-function cfRefreshState(){
+// v2.8.4 (Item 3): saveFee passes clearAmountIfFullyPaid after recording a
+// payment, so the just-recorded final amount does not sit in the disabled
+// field next to "Fully paid ✓". The default (open / student / month /
+// typing refreshes) never clears, so the v2.8 (A4) fully-paid-on-open
+// prefill of the actual fee amount is unchanged, and a partial payment
+// (balance still > 0) leaves the typed amount as-is under the existing
+// over-balance guard.
+function cfRefreshState(clearAmountIfFullyPaid){
   const stuEl = document.getElementById('cfStudent');
   const monthEl = document.getElementById('cfMonth');
   const amtField = document.getElementById('cfAmount');
@@ -6087,6 +6107,7 @@ function cfRefreshState(){
   const s = DB.students.find(x=>String(x.id)===String(stuEl.value));
   if(!s) return;
   const { balance } = cfBalanceFor(s, monthEl.value);
+  if(clearAmountIfFullyPaid && balance<=0) amtField.value = '';
   const amt = parseNum(amtField.value);
   if(line){
     line.innerHTML = balance<=0
@@ -6129,13 +6150,19 @@ async function saveFee(){
     // optimistic payment too — the header/row repainted immediately but
     // #cfBalanceLine kept showing the pre-payment balance until the success
     // dialog replaced the modal. Partial -> new remaining balance; full ->
-    // "Fully paid ✓" with Record disabled. The typed amount is left as-is;
-    // cfRefreshState's existing over-balance guard disables Record when the
-    // typed amount now exceeds the remaining balance, so the same amount
-    // can never be recorded twice by a second tap.
-    cfRefreshState();
+    // "Fully paid ✓" with Record disabled. A partial payment leaves the
+    // typed amount as-is; cfRefreshState's existing over-balance guard
+    // disables Record when the typed amount now exceeds the remaining
+    // balance, so the same amount can never be recorded twice by a second
+    // tap. v2.8.4 (Item 3): a final payment that fully pays the bill
+    // clears the amount field instead of leaving the recorded amount in
+    // the disabled field; if the cloud write fails, the typed amount is
+    // restored with the rest of the rollback so the payment can be retried.
+    const amtField = document.getElementById('cfAmount');
+    const prevAmtFieldValue = amtField ? amtField.value : '';
+    cfRefreshState(true);
     const ok = await apiUpdate('fees', existing.id, {paid:newPaid, date:todayLocalISO(), method});
-    if(!ok){ existing.paid = prevPaid; existing.date = prevDate; existing.method = prevMethod; RENDER.fees(); cfRefreshState(); return; }
+    if(!ok){ existing.paid = prevPaid; existing.date = prevDate; existing.method = prevMethod; if(amtField) amtField.value = prevAmtFieldValue; RENDER.fees(); cfRefreshState(); return; }
     RENDER.fees(); saveDB();
     showFeePaymentSuccess(existing, stu, amt); // v2.6: success state offers the WhatsApp receipt
     return;
@@ -6163,7 +6190,9 @@ async function saveFee(){
   // v2.8.3 (C): refresh the balance line before closing (the new record is
   // fully paid, so it reads "Fully paid ✓") — no stale pre-payment balance
   // can be seen even for a frame before the success dialog replaces it.
-  cfRefreshState();
+  // v2.8.4 (Item 3): the recorded amount is cleared from the field too,
+  // same as the existing-bill final-payment path above.
+  cfRefreshState(true);
   closeModal(); RENDER.fees(); saveDB(); showFeePaymentSuccess(row, stu, amt); // v2.6: success state offers the WhatsApp receipt
   const ok = await apiUpdate('students', stu.id, {dues:newDues});
   if(!ok){ stu.dues = prevDues; RENDER.fees(); }

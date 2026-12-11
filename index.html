@@ -366,10 +366,11 @@ tbody tr:hover{background:#FBF8EF;}
     <div class="pitch">
       <h1>One register for the whole school &mdash; admissions to alumni.</h1>
       <p>Attendance, fees, exams, payroll, transport and parent communication in a single, secure system &mdash; built and branded for your institute, at a fraction of what the big platforms charge.</p>
+      <!-- v2.8 (C-ui-fixes-2): stats now state the true module count (17) and role-based access instead of the unverifiable encryption claim. -->
       <div class="stats">
-        <div><b>50+</b><span>Modules</span></div>
+        <div><b>17</b><span>Modules</span></div>
         <div><b>100%</b><span>Your branding</span></div>
-        <div><b>256-bit</b><span>Encryption</span></div>
+        <div><b>Role-based</b><span>Access control</span></div>
       </div>
     </div>
     <div class="foot">Built &amp; supported by <b>Minhas</b> &nbsp;&bull;&nbsp; Call / WhatsApp <b>0302-1633669</b></div>
@@ -1506,7 +1507,7 @@ function showNotifications(){
     <div class="modal-head"><h3>Notifications</h3><button class="close-x" onclick="closeModal()" aria-label="Close">✕</button></div>
     <div class="modal-body">
       <b style="font-size:13px;color:var(--ink);">Recent notices</b>
-      ${recent.map(n=>`<div class="notice"><div class="meta">${escapeHtml(n.date)} · ${escapeHtml(n.audience)}</div><h4>${escapeHtml(n.title)}</h4></div>`).join('') || '<div style="font-size:12.5px;color:var(--slate-soft);padding:8px 0;">No notices yet.</div>'}
+      ${recent.map(n=>`<div class="notice"><div class="meta">${friendlyDate(n.date)} · ${escapeHtml(n.audience)}</div><h4>${escapeHtml(n.title)}</h4></div>`).join('') || '<div style="font-size:12.5px;color:var(--slate-soft);padding:8px 0;">No notices yet.</div>'}
       <b style="font-size:13px;color:var(--ink);display:block;margin-top:14px;">Fees due</b>
       ${dueStudents.map(s=>`<div style="display:flex;justify-content:space-between;font-size:13px;padding:8px 0;border-bottom:1px solid var(--line);"><span>${escapeHtml(s.name)} <span style="color:var(--slate-soft);">(${escapeHtml(s.cls)}-${escapeHtml(s.sec)})</span></span><b style="color:var(--danger);">${fmt(studentDues(s))}</b></div>`).join('') || '<div style="font-size:12.5px;color:var(--slate-soft);padding:8px 0;">No pending dues ✓</div>'}
       ${defaultersList(DB.students).length>8 ? `<div style="font-size:12px;color:var(--slate-soft);padding-top:6px;">+ ${defaultersList(DB.students).length-8} more — see Fees &amp; Accounts.</div>` : ''}
@@ -1757,6 +1758,14 @@ function friendlyDate(dateStr){
   if(isNaN(d)) return '—';
   return d.toLocaleDateString('en-GB',{day:'numeric',month:'short',year:'numeric'});
 }
+// v2.8 (C-ui-fixes-2): singular/plural for count labels ("1 student", "2 students").
+function plural(n, singular){ return n===1 ? singular : singular+'s'; }
+// v2.8 (C-ui-fixes-2): friendly date for plain YYYY-MM-DD values; anything
+// else (datetimes, '-', blank) is left as-is so Trash labels never lose data.
+function friendlyDateOrRaw(s){
+  if(!s || s==='-') return '—';
+  return /^\d{4}-\d{2}-\d{2}$/.test(String(s)) ? friendlyDate(s) : s;
+}
 function daysBetween(dateStr){
   const d = new Date(dateStr+'T00:00:00');
   const today = new Date(new Date().toISOString().slice(0,10)+'T00:00:00');
@@ -1773,12 +1782,16 @@ function avatarHtml(s, size){
 function uid(arr){ return Math.max(0,...arr.map(a=>a.id))+1; }
 
 /* simple SVG bar chart */
+// v2.8 (A3): heights are strictly proportional to the values — 0 renders a
+// zero-height bar, never a minimum-height one. (Verify-first: the old code
+// already scaled 0 to 0 in the normal case; the real defect was the all-zero
+// case, where max was 0 and every height came out NaN in the SVG.)
 function barChart(values,labels,color){
-  const w=340,h=140,pad=22,max=Math.max(...values)*1.15;
+  const w=340,h=140,pad=22,max=Math.max(0,...values)*1.15;
   const bw = (w-pad*2)/values.length - 8;
   let bars='', labs='';
   values.forEach((v,i)=>{
-    const bh = (v/max)*(h-30);
+    const bh = max>0 ? (Math.max(0,v)/max)*(h-30) : 0;
     const x = pad + i*((w-pad*2)/values.length) + 4;
     const y = h-24-bh;
     bars += `<rect x="${x}" y="${y}" width="${bw}" height="${bh}" rx="3" fill="${color}"><title>${escapeHtml(labels[i])}: ${v}</title></rect>`;
@@ -1949,7 +1962,7 @@ RENDER.dashboard = function(){
     <div class="card accent"><h3>Active Students</h3><div class="stat-num tabular">${totalStudents}</div><div class="stat-sub">${joinedThisMonth>0 ? '+'+joinedThisMonth+' joined this month' : 'No new admissions this month'}</div></div>
     <div class="card accent"><h3>Fee Collected (${thisMonthName})</h3><div class="stat-num tabular">${fmt(collectedThisMonth)}</div><div class="stat-sub">${fmt(totalDue)} outstanding</div></div>
     <div class="card accent"><h3>Staff Members</h3><div class="stat-num tabular">${staffCount}</div><div class="stat-sub">${DB.staff.filter(s=>s.role==='Teacher').length} teaching</div></div>
-    <div class="card accent"><h3>Today's Attendance</h3><div class="stat-num tabular">${att.hasMarks ? att.present : '—'}</div><div class="stat-sub">${att.hasMarks ? att.present+' present · '+att.absent+' absent · '+att.leave+' leave' : 'Not marked yet today'} · ${att.markedClasses} of ${att.totalClasses} classes marked</div></div>
+    <div class="card accent"><h3>Today's Attendance</h3><div class="stat-num tabular">${att.hasMarks ? att.present : '<span style="font-size:15px;font-weight:600;">Not marked yet today</span>'}</div><div class="stat-sub">${att.hasMarks ? att.present+' present · '+att.absent+' absent · '+att.leave+' leave' : 'Not marked yet today'} · ${att.markedClasses} of ${att.totalClasses} classes marked</div></div>
   </div>
 
   <div class="grid g3" style="align-items:start;">
@@ -1975,7 +1988,7 @@ RENDER.dashboard = function(){
   <div class="grid g3" style="margin-top:16px;">
     <div class="card" style="grid-column:span 2;">
       <div class="card-head"><div><h2>Recent Notices</h2></div><button class="btn btn-ghost btn-sm" onclick="navigate('notices')">View all</button></div>
-      ${DB.notices.slice(0,3).map(n=>`<div class="notice"><div class="meta">${escapeHtml(n.date)} · ${escapeHtml(n.audience)}</div><h4>${escapeHtml(n.title)}</h4><p>${escapeHtml(n.body)}</p></div>`).join('')}
+      ${DB.notices.slice(0,3).map(n=>`<div class="notice"><div class="meta">${friendlyDate(n.date)} · ${escapeHtml(n.audience)}</div><h4>${escapeHtml(n.title)}</h4><p>${escapeHtml(n.body)}</p></div>`).join('')}
     </div>
     <div class="card">
       <div class="card-head"><div><h2>Admissions Pipeline</h2></div></div>
@@ -2030,7 +2043,7 @@ function renderParentDashboard(){
   <div class="grid g3" style="align-items:start;">
     <div class="card" style="grid-column:span 2;">
       <div class="card-head"><div><h2>Recent Notices</h2></div><button class="btn btn-ghost btn-sm" onclick="navigate('notices')">View all</button></div>
-      ${notices.map(n=>`<div class="notice"><div class="meta">${escapeHtml(n.date)} · ${escapeHtml(n.audience)}</div><h4>${escapeHtml(n.title)}</h4><p>${escapeHtml(n.body)}</p></div>`).join('') || '<div style="font-size:13px;color:var(--slate-soft);padding:8px 0;">No notices yet.</div>'}
+      ${notices.map(n=>`<div class="notice"><div class="meta">${friendlyDate(n.date)} · ${escapeHtml(n.audience)}</div><h4>${escapeHtml(n.title)}</h4><p>${escapeHtml(n.body)}</p></div>`).join('') || '<div style="font-size:13px;color:var(--slate-soft);padding:8px 0;">No notices yet.</div>'}
     </div>
     <div class="card">
       <div class="card-head"><div><h2>Quick Links</h2></div></div>
@@ -2144,7 +2157,7 @@ function openAddStudent(prefill, editId){
         <div class="field"><label>Class</label><select id="nsClass" onchange="updateClassCount()">${DB.classes.map(c=>`<option value="${escapeHtml(c)}" ${c===defaultCls?'selected':''}>${escapeHtml(c)}</option>`).join('')}</select></div>
         <div class="field"><label>Section</label><select id="nsSection" onchange="updateClassCount()">${DB.sections.map(sec=>`<option ${sec===defaultSec?'selected':''}>${escapeHtml(sec)}</option>`).join('')}</select></div>
       </div>
-      <div id="nsClassCount" style="font-size:12px;color:var(--slate-soft);margin:-8px 0 14px;">Class ${escapeHtml(defaultCls)} has ${DB.students.filter(s=>s.cls===defaultCls).length} students right now.</div>
+      <div id="nsClassCount" style="font-size:12px;color:var(--slate-soft);margin:-8px 0 14px;">Class ${escapeHtml(defaultCls)} has ${(n=>n+' '+plural(n,'student'))(DB.students.filter(s=>s.cls===defaultCls).length)} right now.</div>
 
       <div class="field"><label>Joining Date</label><input type="date" id="nsJoinDate" value="${escapeHtml(prefill&&prefill.joinDate?prefill.joinDate:new Date().toISOString().slice(0,10))}"></div>
 
@@ -2177,7 +2190,7 @@ function openAddStudent(prefill, editId){
 function updateClassCount(){
   const cls = document.getElementById('nsClass').value;
   const count = DB.students.filter(s=>s.cls===cls).length;
-  document.getElementById('nsClassCount').textContent = `Class ${cls} mein is waqt ${count} students hain.`;
+  document.getElementById('nsClassCount').textContent = `Class ${cls} mein is waqt ${count} ${plural(count,'student')} ${count===1?'hai':'hain'}.`;
 }
 function handleStudentPhoto(evt){
   const file = evt.target.files[0];
@@ -2202,6 +2215,24 @@ function handleStudentPhoto(evt){
     img.src = e.target.result;
   };
   reader.readAsDataURL(file);
+}
+// v2.8 (A1): one-time admission fee from the class fee structure, billed
+// as a fee record (kind 'admission', month label 'Admission fee') so it
+// flows through dues, challans and Collect Fee like any other charge. Only
+// on student creation, only when the class has a non-zero Admission fee
+// set, and never twice for the same student. (The separate, manually-
+// entered Registration Fees collection is untouched.)
+async function maybeCreateAdmissionFee(student){
+  if(!student) return null;
+  const fs = (DB.feeStructure||[]).find(x=>x.cls===student.cls) || {};
+  const amt = Number(fs.admission)||0;
+  if(amt <= 0) return null;
+  if((DB.fees||[]).some(f=>String(f.studentId)===String(student.id) && f.kind==='admission')) return null;
+  const row = await apiCreate('fees', { studentId: student.id, month:'Admission fee', amount: amt, paid: 0,
+    date: todayLocalISO(), dueDate: todayLocalISO(), method: '', kind:'admission' });
+  if(!row){ toast('⚠️ Admission fee of '+fmt(amt)+' could not be added to dues for '+student.name+' — record it manually.'); return null; }
+  DB.fees.push(row);
+  return row;
 }
 async function saveStudent(){
   const name = document.getElementById('nsName').value.trim();
@@ -2262,6 +2293,7 @@ async function saveStudent(){
   const row = await apiCreate('students', payload);
   if(!row) return;
   DB.students.push(row);
+  await maybeCreateAdmissionFee(row); // v2.8 (A1): admission fee from the class fee structure (one-time, only on creation)
   if(regFee > 0){
     const regRow = await apiCreate('registrations', { studentId: row.id, amount: regFee, date: new Date().toISOString().slice(0,10), method:'Cash', note:'New admission' });
     if(regRow) DB.registrations.push(regRow);
@@ -2316,7 +2348,7 @@ async function promoteClass(){
   if(from===to){ toast('From and To classes must be different'); return; }
   const moving = DB.students.filter(s=>s.cls===from && s.status==='Active');
   if(!moving.length){ toast('No active students in Class '+from); return; }
-  if(!confirm('Promote '+moving.length+' students from Class '+from+' to Class '+to+'? Dues carry forward.')) return;
+  if(!confirm('Promote '+moving.length+' '+plural(moving.length,'student')+' from Class '+from+' to Class '+to+'? Dues carry forward.')) return;
   let okCount = 0;
   for(const st of moving){
     const ok = await apiUpdate('students', st.id, {cls: to});
@@ -2326,7 +2358,7 @@ async function promoteClass(){
   saveDB();
   await saveCloudSettings(); // syncs the new academic year (if any) to every device
   closeModal(); RENDER.students();
-  toast('Promoted '+okCount+' of '+moving.length+' students to Class '+to+(year?' · Session '+year:'')+' ✓');
+  toast('Promoted '+okCount+' of '+moving.length+' '+plural(moving.length,'student')+' to Class '+to+(year?' · Session '+year:'')+' ✓');
 }
 
 /* ---------------- START EMPTY + SETUP WIZARD (P0-8) ---------------- */
@@ -2609,6 +2641,15 @@ async function confirmBulkImport(){
   toast(`Imported ${imported} student${imported===1?'':'s'}${failed?`, ${failed} skipped`:''} ✓`);
 }
 
+// v2.8 (A6): transport route name for the student profile. The student
+// record stores a route id — resolve it to the route name (+ vehicle); a
+// missing or unknown id shows "No transport", never a raw id.
+function transportLabelFor(s){
+  if(!s || s.transportRoute==null || s.transportRoute==='') return 'No transport';
+  const t = (DB.transport||[]).find(x=>String(x.id)===String(s.transportRoute));
+  if(!t) return 'No transport';
+  return t.route + (t.vehicle ? ' — '+t.vehicle : '');
+}
 function openViewStudent(id){
   const s = DB.students.find(x=>String(x.id)===String(id));
   const history = DB.fees.filter(f=>String(f.studentId)===String(s.id)).sort((a,b)=>a.date<b.date?-1:1);
@@ -2636,6 +2677,7 @@ function openViewStudent(id){
         <div><b>Fee Dues</b><div style="color:${studentDues(s)>0?'var(--danger)':'var(--success)'};font-weight:700;">${studentDues(s)>0?fmt(studentDues(s)):'Cleared'}</div></div>
         <div><b>Monthly Fee</b><div style="color:var(--slate-soft);">${s.monthlyFee?fmt(s.monthlyFee):'Not set'}</div></div>
         <div><b>Status</b><div><span class="badge ${s.status==='Active'?'success':'neutral'}">${escapeHtml(s.status)}</span></div></div>
+        <div><b>Transport</b><div style="color:var(--slate-soft);">${escapeHtml(transportLabelFor(s))}</div></div>
       </div>
       <div style="margin-top:18px;padding-top:14px;border-top:1px solid var(--line);text-align:center;">
         <b style="font-size:13px;color:var(--ink);display:block;margin-bottom:8px;">Student QR Code</b>
@@ -2667,7 +2709,7 @@ function openViewStudent(id){
                 const overdue = bal>0 && f.dueDate && f.dueDate < new Date().toISOString().slice(0,10);
                 return `<tr style="border-top:1px solid var(--line);">
                   <td style="padding:6px 0;">${escapeHtml(f.month)}</td>
-                  <td class="tabular" style="color:${overdue?'var(--danger)':'var(--slate-soft)'};">${f.dueDate||'—'}</td>
+                  <td class="tabular" style="color:${overdue?'var(--danger)':'var(--slate-soft)'};">${f.dueDate?friendlyDate(f.dueDate):'—'}</td>
                   <td class="tabular">${fmt(f.amount)}</td>
                   <td class="tabular">${fmt(f.paid)}</td>
                   <td><span class="badge ${bal===0?'success':(overdue?'danger':(f.paid>0?'warn':'danger'))}" style="font-size:9.5px;">${bal===0?'Paid':overdue?'Overdue':(f.paid>0?'Partial':'Unpaid')}</span></td>
@@ -3397,7 +3439,7 @@ RENDER.exams = function(){
       <div class="card accent">
         <h3>Class ${escapeHtml(e.cls)}</h3>
         <div style="font-family:'Fraunces';font-size:19px;font-weight:600;color:var(--ink);margin:4px 0;">${escapeHtml(e.name)}</div>
-        <div class="stat-sub">Scheduled: ${escapeHtml(e.date)}</div>
+        <div class="stat-sub">Scheduled: ${friendlyDate(e.date)}</div>
         <div style="margin-top:14px;display:flex;gap:6px;flex-wrap:wrap;">
           <button class="btn btn-ghost btn-sm" onclick="buildForExam('${e.id}')">Build Result Card</button>
           <button class="btn btn-ghost btn-sm" onclick="openClassResultSheet('${e.id}')">Class Result Sheet</button>
@@ -3954,9 +3996,12 @@ function classResultRows(cls, examKey){
 }
 function classResultSheetHTML(cls, examKey, examLabel, examDate){
   const rows = classResultRows(cls, examKey);
+  // v2.8 (C-ui-fixes-2): meta line built from parts so a missing exam date
+  // leaves no leading "·", and the count reads "1 of 1 student has …".
+  const markedCount = rows.filter(r=>r.marks.length).length;
   return `<div style="padding:34px;font-family:Arial,sans-serif;color:#222;background:#fff;">${feeDocHeadHTML('Class Result Sheet')}
     <div style="font-size:15px;font-weight:700;margin-bottom:4px;">${escapeHtml(examLabel)} — Class ${escapeHtml(cls)}</div>
-    <div style="font-size:12px;color:#888;margin-bottom:16px;">${escapeHtml(examDate||'')} · ${rows.filter(r=>r.marks.length).length} of ${rows.length} students have saved marks</div>
+    <div style="font-size:12px;color:#888;margin-bottom:16px;">${[examDate?friendlyDate(examDate):'', markedCount+' of '+rows.length+' '+plural(rows.length,'student')+' '+(markedCount===1?'has':'have')+' saved marks'].filter(Boolean).join(' · ')}</div>
     <table style="width:100%;border-collapse:collapse;font-size:12.5px;">
       <thead><tr style="background:#f4f1e8;"><th style="border:1px solid #ddd;padding:7px 9px;">Pos</th><th style="border:1px solid #ddd;padding:7px 9px;text-align:left;">Student</th><th style="border:1px solid #ddd;padding:7px 9px;">Roll</th><th style="border:1px solid #ddd;padding:7px 9px;">Obtained</th><th style="border:1px solid #ddd;padding:7px 9px;">Total</th><th style="border:1px solid #ddd;padding:7px 9px;">%</th><th style="border:1px solid #ddd;padding:7px 9px;">Grade</th></tr></thead>
       <tbody>${rows.map(r=>`<tr><td style="border:1px solid #ddd;padding:6px 9px;text-align:center;font-weight:700;">${r.position}</td><td style="border:1px solid #ddd;padding:6px 9px;">${escapeHtml(r.st.name)}</td><td style="border:1px solid #ddd;padding:6px 9px;text-align:center;">${escapeHtml(r.st.roll)}</td><td style="border:1px solid #ddd;padding:6px 9px;text-align:center;">${r.marks.length?r.obt:'—'}</td><td style="border:1px solid #ddd;padding:6px 9px;text-align:center;">${r.marks.length?r.tot:'—'}</td><td style="border:1px solid #ddd;padding:6px 9px;text-align:center;">${r.marks.length?r.pct+'%':'—'}</td><td style="border:1px solid #ddd;padding:6px 9px;text-align:center;font-weight:700;">${r.marks.length?r.grade:'—'}</td></tr>`).join('') || '<tr><td colspan="7" style="padding:14px;text-align:center;color:#888;">No students in this class.</td></tr>'}</tbody></table>
@@ -4471,12 +4516,37 @@ function openAddExam(){
     <div class="modal-foot"><button class="btn btn-ghost" onclick="closeModal()">Cancel</button><button class="btn btn-primary" style="width:auto;" onclick="saveExam()">Schedule</button></div>
   `);
 }
+// v2.8 (A1): exam fee from the class fee structure, billed once per exam
+// to every Active student in that class (kind 'exam-fee', labelled with the
+// exam name and date). Idempotent per exam: the fee record stores the exam
+// id, so re-running never bills the same exam twice. Zero/unset exam fee
+// = no records.
+async function createExamFeeRecords(exam){
+  const fs = (DB.feeStructure||[]).find(x=>x.cls===exam.cls) || {};
+  const amt = Number(fs.exam)||0;
+  if(amt <= 0) return { created:0, failed:0 };
+  const label = 'Exam fee — '+exam.name + (exam.date && exam.date!=='-' ? ' ('+exam.date+')' : '');
+  const dueDate = (exam.date && /^\d{4}-\d{2}-\d{2}$/.test(exam.date)) ? exam.date : todayLocalISO();
+  let created = 0, failed = 0;
+  for(const s of DB.students){
+    if(s.status !== 'Active' || s.cls !== exam.cls) continue;
+    if((DB.fees||[]).some(f=>String(f.studentId)===String(s.id) && f.kind==='exam-fee' && String(f.examId)===String(exam.id))) continue;
+    const row = await apiCreate('fees', { studentId: s.id, month: label, amount: amt, paid: 0,
+      date: todayLocalISO(), dueDate, method: '', kind:'exam-fee', examId: exam.id });
+    if(!row){ failed++; continue; }
+    DB.fees.push(row);
+    created++;
+  }
+  return { created, failed };
+}
 async function saveExam(){
   const name = document.getElementById('exName').value.trim();
   if(!name){toast('Enter exam name');return;}
   const row = await apiCreate('exams', {name,cls:document.getElementById('exClass').value||'-',date:document.getElementById('exDate').value||'-'});
   if(!row) return;
   DB.exams.push(row);
+  const feeRes = await createExamFeeRecords(row); // v2.8 (A1): exam fee from the class fee structure (one record per Active student, idempotent per exam)
+  if(feeRes.failed) toast('⚠️ Exam fee could not be added for '+feeRes.failed+' student'+(feeRes.failed===1?'':'s')+' — add it manually.');
   closeModal(); RENDER.exams(); if(!cloudMode) saveDB(); toast('Exam scheduled ✓');
 }
 
@@ -4532,6 +4602,9 @@ RENDER.timetable = function(forceReload){
   </div>`}
   `;
 };
+// v2.8 (A2): an empty cell renders BLANK — only a cell whose stored
+// subject is exactly 'Break' shows Break. (New periods and cleared cells
+// now store '' instead of 'Break'; see addTtRow / applyTtCellEdit.)
 function renderTtGridHtml(canEdit){
   return `
     <div class="tt-cell tt-head">Time</div>
@@ -4540,7 +4613,7 @@ function renderTtGridHtml(canEdit){
       <div class="tt-cell tt-time" ${canEdit?`style="cursor:pointer;" onclick="openEditTtTime(${ri})" title="Click to change this period's time, or remove it"`:''}>${escapeHtml(row.time)}</div>
       ${row.cells.map((cell,ci)=>{
         if(cell.subject==='Break') return `<div class="tt-cell" style="${canEdit?'cursor:pointer;':''}color:var(--slate-soft);" ${canEdit?`onclick="openEditTtCell(${ri},${ci})"`:''}>Break</div>`;
-        return `<div class="tt-cell subj" style="${canEdit?'cursor:pointer;':''}" ${canEdit?`onclick="openEditTtCell(${ri},${ci})"`:''}>${escapeHtml(cell.subject||'—')}${cell.room?`<small>Room ${escapeHtml(cell.room)}</small>`:''}${cell.teacher?`<small>${escapeHtml(cell.teacher)}</small>`:''}</div>`;
+        return `<div class="tt-cell subj" style="${canEdit?'cursor:pointer;':''}" ${canEdit?`onclick="openEditTtCell(${ri},${ci})"`:''}>${escapeHtml(cell.subject||'')}${cell.room?`<small>Room ${escapeHtml(cell.room)}</small>`:''}${cell.teacher?`<small>${escapeHtml(cell.teacher)}</small>`:''}</div>`;
       }).join('')}
     `).join('')}
   `;
@@ -4566,7 +4639,7 @@ function printTimetable(){
     <thead><tr style="background:#f4f1e8;"><th style="border:1px solid #ddd;padding:8px 10px;text-align:left;">Time</th>${DB.ttDays.map(d=>`<th style="border:1px solid #ddd;padding:8px 10px;text-align:left;">${escapeHtml(d)}</th>`).join('')}</tr></thead>
     <tbody>${grid.map(row=>`<tr><td style="border:1px solid #ddd;padding:7px 10px;font-weight:700;white-space:nowrap;">${escapeHtml(row.time)}</td>${(row.cells||[]).map(cell=>{
       if(cell.subject==='Break') return `<td style="border:1px solid #ddd;padding:7px 10px;color:#888;">Break</td>`;
-      return `<td style="border:1px solid #ddd;padding:7px 10px;">${escapeHtml(cell.subject||'—')}${cell.teacher?`<br><span style="font-size:11px;color:#777;">${escapeHtml(cell.teacher)}</span>`:''}${cell.room?`<br><span style="font-size:11px;color:#777;">Room ${escapeHtml(cell.room)}</span>`:''}</td>`;
+      return `<td style="border:1px solid #ddd;padding:7px 10px;">${escapeHtml(cell.subject||'')}${cell.teacher?`<br><span style="font-size:11px;color:#777;">${escapeHtml(cell.teacher)}</span>`:''}${cell.room?`<br><span style="font-size:11px;color:#777;">Room ${escapeHtml(cell.room)}</span>`:''}</td>`;
     }).join('')}</tr>`).join('')}</tbody></table>`;
   const html = `<div style="padding:34px;font-family:Arial,sans-serif;color:#222;background:#fff;">${feeDocHeadHTML('Weekly Timetable — Class '+currentTtClass)}${body}
     <div style="text-align:center;margin-top:26px;font-size:10.5px;color:#aaa;">${escapeHtml(DB.settings.schoolName)} · ${escapeHtml(DB.settings.contact||'')}</div></div>`;
@@ -4587,7 +4660,10 @@ function openEditTtCell(ri,ci){
   `);
 }
 function applyTtCellEdit(ri,ci){
-  const subj = document.getElementById('ttSubj').value.trim() || 'Break';
+  // v2.8 (A2): clearing the subject leaves the cell EMPTY — only a cell
+  // where the user explicitly typed 'Break' stores 'Break'. (Was: an empty
+  // input silently stored 'Break', so every cleared cell printed "Break".)
+  const subj = document.getElementById('ttSubj').value.trim() || '';
   const room = document.getElementById('ttRoom').value.trim();
   const teacher = document.getElementById('ttTeacher').value.trim();
   workingTtGrid[ri].cells[ci] = { subject: subj, room: subj==='Break' ? '' : room, teacher: subj==='Break' ? '' : teacher };
@@ -4629,7 +4705,9 @@ function deleteTtRow(ri){
 }
 function addTtRow(){
   if(ttSaving){ toast('Timetable is saving — please wait a moment before editing.'); return; }
-  workingTtGrid.push({ time:'New Period', cells: DB.ttDays.map(()=>({subject:'Break',room:'',teacher:''})) });
+  // v2.8 (A2): a new period starts EMPTY — it used to fill every cell with
+  // subject 'Break', so a fresh period printed a row of "Break" cells.
+  workingTtGrid.push({ time:'New Period', cells: DB.ttDays.map(()=>({subject:'',room:'',teacher:''})) });
   refreshTtGrid();
   toast('New period added at the bottom — click its time to set it, then Save Changes');
 }
@@ -4757,19 +4835,23 @@ RENDER.fees = function(){
   const totalMaterials = DB.materialCharges.reduce((a,m)=>a+m.amount,0);
   const todayStr = todayLocalISO();
 
+  // v2.8 (C-ui-fixes-2): Unpaid = ALL unpaid records (overdue included);
+  // Overdue = the unpaid-and-past-due subset. Counts and the filtered list
+  // are computed from the same flags, so the pill counts can never disagree
+  // with the list. Works for every fee kind (tuition, transport, admission,
+  // exam, instalment, library-fine) — no kind is special-cased.
   const feeRows = scopedFees.map(f=>{
     const bal = f.amount-f.paid;
     const overdue = bal>0 && f.dueDate && f.dueDate < todayStr;
-    const status = bal===0 ? 'paid' : overdue ? 'overdue' : 'unpaid';
-    return {f, bal, overdue, status};
-  }).filter(r => feeStatusFilter==='all' || r.status===feeStatusFilter);
+    const unpaid = bal>0;
+    return {f, bal, overdue, unpaid};
+  }).filter(r => feeStatusFilter==='all' || (feeStatusFilter==='paid' ? r.bal===0 : feeStatusFilter==='unpaid' ? r.unpaid : r.overdue));
 
   const counts = { all: scopedFees.length, paid:0, unpaid:0, overdue:0 };
   scopedFees.forEach(f=>{
     const bal = f.amount-f.paid;
     if(bal===0) counts.paid++;
-    else if(f.dueDate && f.dueDate<todayStr) counts.overdue++;
-    else counts.unpaid++;
+    else { counts.unpaid++; if(f.dueDate && f.dueDate<todayStr) counts.overdue++; }
   });
 
   content().innerHTML = `
@@ -4789,7 +4871,7 @@ RENDER.fees = function(){
       `).join('')}
     </div>
     <div class="spacer"></div>
-    ${['Admin','Accountant'].includes(DB.user.role) ? `<select id="genBillMonth" title="Month to generate bills for" style="padding:7px 10px;border:1px solid var(--line);border-radius:8px;background:#fff;font-size:13px;">${feeMonthOptions().map(m=>`<option value="${m}" ${m===currentMonthLabel?'selected':''}>${m}</option>`).join('')}</select> <button class="btn btn-ghost" onclick="onGenerateBills()">${icon('plus')} Generate Bills</button> <button class="btn btn-gold" onclick="openCollectFee()">${icon('plus')} Collect Fee</button>` : ''}
+    ${['Admin','Accountant'].includes(DB.user.role) ? `<select id="genBillMonth" title="Month to generate bills for" style="padding:7px 10px;border:1px solid var(--line);border-radius:8px;background:#fff;font-size:13px;">${feeMonthOptions().map(m=>`<option value="${m}" ${m===currentMonthLabel?'selected':''}>${m}</option>`).join('')}</select> <button class="btn btn-ghost" onclick="onGenerateBills()">${icon('plus')} Generate Bills</button> <button class="btn btn-gold" onclick="openCollectFee()">${icon('plus')} Collect Fee</button> <select id="bulkChallanClass" title="Class for bulk challans" style="padding:7px 10px;border:1px solid var(--line);border-radius:8px;background:#fff;font-size:13px;">${DB.classes.map(c=>`<option value="${escapeHtml(c)}">${escapeHtml(c)}</option>`).join('')}</select> <select id="bulkChallanMonth" title="Month for bulk challans" style="padding:7px 10px;border:1px solid var(--line);border-radius:8px;background:#fff;font-size:13px;">${feeMonthOptions().map(m=>`<option value="${m}" ${m===currentMonthLabel?'selected':''}>${m}</option>`).join('')}</select> <button class="btn btn-ghost" onclick="printBulkChallans()">${icon('print')} Print All Challans</button>` : ''}
   </div>
   <div class="table-wrap"><table>
     <thead><tr><th>Student</th><th>Month</th><th>Due Date</th><th>Amount</th><th>Paid</th><th>Balance</th><th>Method</th><th>Paid On</th><th>Status</th>${['Admin','Accountant'].includes(DB.user.role)?'<th></th>':''}</tr></thead>
@@ -4810,7 +4892,7 @@ RENDER.fees = function(){
           <td>${escapeHtml(f.method)}</td>
           <td class="tabular">${f.paid>0?friendlyDate(f.date):'—'}</td>
           <td><span class="badge ${bal===0?'success':(overdue?'danger':(f.paid>0?'warn':'danger'))}">${bal===0?'Paid':overdue?'Overdue':(f.paid>0?'Partial':'Unpaid')}</span></td>
-          ${['Admin','Accountant'].includes(DB.user.role)?`<td style="white-space:nowrap;">${f.paid>0?`<button class="btn btn-ghost btn-sm" onclick="sendFeeReceiptWhatsApp('${f.id}')">WhatsApp</button> `:''}<button class="btn btn-ghost btn-sm" onclick="printFeeReceipt('${f.id}')">Receipt</button> ${f.kind==='library-fine'?'':`<button class="btn btn-ghost btn-sm" onclick="printFeeChallan('${f.studentId}','${escapeHtml(f.month)}')">Challan</button> `}<button class="icon-btn" aria-label="Delete fee record" onclick="deleteFee('${f.id}')">${icon('trash')}</button></td>`:''}
+          ${['Admin','Accountant'].includes(DB.user.role)?`<td style="white-space:nowrap;">${f.paid>0?`<button class="btn btn-ghost btn-sm" onclick="sendFeeReceiptWhatsApp('${f.id}')">WhatsApp</button> `:''}<button class="btn btn-ghost btn-sm" onclick="printFeeReceipt('${f.id}')">Receipt</button> ${['library-fine','transport','admission','exam-fee'].includes(f.kind)?'':`<button class="btn btn-ghost btn-sm" onclick="printFeeChallan('${f.studentId}','${escapeHtml(f.month)}')">Challan</button> `}<button class="icon-btn" aria-label="Delete fee record" onclick="deleteFee('${f.id}')">${icon('trash')}</button></td>`:''}
         </tr>`;
       }).join('') || `<tr><td colspan="10" style="text-align:center;padding:24px;color:var(--slate-soft);">No fee records match this filter.</td></tr>`}
     </tbody>
@@ -4828,7 +4910,7 @@ RENDER.fees = function(){
           <td>${avatarHtml(stu||{name:'?'})}${stu?escapeHtml(stu.name):'Unknown'}</td>
           <td class="tabular" style="font-weight:700;color:var(--ink);">${fmt(r.amount)}</td>
           <td>${escapeHtml(r.method)}</td>
-          <td class="tabular">${escapeHtml(r.date)}</td>
+          <td class="tabular">${friendlyDate(r.date)}</td>
           <td style="color:var(--slate-soft);">${escapeHtml(r.note||'-')}</td>
           <td><button class="icon-btn" onclick="deleteRegistration('${r.id}')">${icon('trash')}</button></td>
         </tr>`;
@@ -4848,7 +4930,7 @@ RENDER.fees = function(){
           <td>${escapeHtml(m.item)}</td>
           <td class="tabular" style="font-weight:700;color:var(--ink);">${fmt(m.amount)}</td>
           <td>${escapeHtml(m.method)}</td>
-          <td class="tabular">${escapeHtml(m.date)}</td>
+          <td class="tabular">${friendlyDate(m.date)}</td>
           <td><button class="icon-btn" onclick="deleteMaterialCharge('${m.id}')">${icon('trash')}</button></td>
         </tr>`;
       }).join('') || `<tr><td colspan="6" style="text-align:center;padding:20px;color:var(--slate-soft);">No material charges recorded yet.</td></tr>`}
@@ -4977,11 +5059,16 @@ function feeBreakdownFor(student, monthLabel){
   // exists (what the school actually billed), otherwise the student's
   // current monthly fee (net of concession). Using the record's amount also
   // stays correct if the fee changed since that month was billed.
-  const tuition = rec ? (Number(rec.amount)||0) : studentMonthlyFee(student);
+  // v2.8 (A1): the month's tuition may instead be split into instalment
+  // records ('<month> — Instalment i of N'); their amounts and payments
+  // sum to the month's tuition. A plain record keeps the old precedence
+  // exactly, so existing bills render unchanged.
+  const instRecs = (DB.fees||[]).filter(f=>String(f.studentId)===String(student.id) && f.kind==='instalment' && String(f.month||'').startsWith(monthLabel+' — Instalment '));
+  const tuition = rec ? (Number(rec.amount)||0) : (instRecs.length ? instRecs.reduce((a,f)=>a+(Number(f.amount)||0),0) : studentMonthlyFee(student));
   const siblingPct = Number(student.siblingDiscount)||0;
   const siblingAmt = Math.round(tuition * siblingPct / 100);
   const concession = Number(student.concession)||0;
-  const paidThisMonth = rec ? (Number(rec.paid)||0) : 0;
+  const paidThisMonth = rec ? (Number(rec.paid)||0) : instRecs.reduce((a,f)=>a+(Number(f.paid)||0),0);
   // Due date (v2.1.1): the challan uses the SAME due date as the fee record
   // for this student+month when one exists (the 1st of the month, set when
   // the fee was recorded). Otherwise the 10th of the billed month. Both are
@@ -4993,11 +5080,37 @@ function feeBreakdownFor(student, monthLabel){
   const fineDate = mi>=0 ? localISODate(Number(y), mi, 10) : '';
   const lateFine = (fineDate && fineDate < todayLocalISO()) ? (Number(fs.lateFine)||0) : 0;
   const arrears = arrearsFor(student, monthLabel);
+  // v2.8 (A1): the other billed heads, as still-unpaid balances. Transport
+  // belongs to this month ('Transport — <month>'); the admission fee and
+  // exam fees are one-off charges still owed. Their labels never parse as
+  // months, so arrearsFor can never count them — no double-count. Nothing
+  // is shown for a month before the student joined, or for a label that is
+  // not a real month at all.
+  let transport = 0, admission = 0, examFee = 0;
+  const examFeeLines = [];
+  const instalments = rec ? [] : instRecs.map(f=>({ label: f.month, amount: Number(f.amount)||0, paid: Number(f.paid)||0 }));
+  let joinKey = null;
+  if(student.joinDate){
+    const j = monthIndexOfLabel(monthLabelOf(student.joinDate));
+    if(j) joinKey = j.y*12 + j.mi;
+  }
+  const inScope = mi>=0 && y && !isNaN(Number(y)) && (joinKey===null || (Number(y)*12 + mi) >= joinKey);
+  if(inScope){
+    const tRec = (DB.fees||[]).find(f=>String(f.studentId)===String(student.id) && f.kind==='transport' && f.month==='Transport — '+monthLabel);
+    if(tRec) transport = Math.max(0,(Number(tRec.amount)||0)-(Number(tRec.paid)||0));
+    const aRec = (DB.fees||[]).find(f=>String(f.studentId)===String(student.id) && f.kind==='admission');
+    if(aRec) admission = Math.max(0,(Number(aRec.amount)||0)-(Number(aRec.paid)||0));
+    (DB.fees||[]).filter(f=>String(f.studentId)===String(student.id) && f.kind==='exam-fee').forEach(f=>{
+      const bal = Math.max(0,(Number(f.amount)||0)-(Number(f.paid)||0));
+      if(bal>0) examFeeLines.push({ label: f.month, balance: bal });
+    });
+    examFee = examFeeLines.reduce((a,l)=>a+l.balance,0);
+  }
   // The challan demands only what is still owed: a fully paid month totals
   // 0 (its paid amount is shown as its own row), so a challan can never
   // contradict the dashboard's outstanding dues.
-  const total = Math.max(0, tuition - siblingAmt + lateFine + arrears - paidThisMonth);
-  return { tuition, siblingAmt, concession, lateFine, arrears, total, dueDate, fs, paidThisMonth, billedFromRecord: !!rec };
+  const total = Math.max(0, tuition - siblingAmt + lateFine + arrears + transport + admission + examFee - paidThisMonth);
+  return { tuition, siblingAmt, concession, lateFine, arrears, total, dueDate, fs, paidThisMonth, billedFromRecord: !!rec || instRecs.length>0, instalments, transport, admission, examFee, examFeeLines };
 }
 function feeDocHeadHTML(label){
   const set = DB.settings;
@@ -5028,12 +5141,17 @@ function printFeeReceipt(feeId){
   const stu = DB.students.find(s=>String(s.id)===String(f.studentId));
   if(!stu){ toast('Student not found'); return; }
   const bd = feeBreakdownFor(stu, f.month);
+  // v2.8 (A8): the spaces sit INSIDE the <b> tags — a space that only
+  // exists between a text node and an inline element is dropped by some
+  // print/PDF text extraction (the bold amount ran into its neighbours);
+  // inside the element it survives every extraction and still renders as
+  // exactly one space. Amounts and logic are untouched.
   const html = `<div style="padding:34px;font-family:Arial,sans-serif;color:#222;background:#fff;">${feeDocHeadHTML('Fee Receipt')}
     ${feeDocStudentTableHTML(stu, f.month, `<tr><td style="padding:4px 0;color:#777;">Receipt No.</td><td style="font-weight:700;">RCPT-${String(f.id).slice(0,8).toUpperCase()}</td><td style="padding:4px 0;color:#777;">Paid On</td><td style="font-weight:700;">${friendlyDate(f.date)}</td></tr><tr><td style="padding:4px 0;color:#777;">Payment Method</td><td style="font-weight:700;">${escapeHtml(f.method)}</td><td style="padding:4px 0;color:#777;">Due Date</td><td style="font-weight:700;">${f.dueDate?friendlyDate(f.dueDate):'—'}</td></tr>`)}
-    ${feeDocRowsHTML([[(f.kind==='library-fine'?f.month:'Tuition fee — '+f.month), f.amount],['Amount paid', -f.paid],['Balance remaining', f.amount-f.paid]], f.amount)}
-    <p style="font-size:13px;line-height:1.8;">Received with thanks the sum of <b>${fmt(f.paid)}</b> from the guardian of <b>${escapeHtml(stu.name)}</b> towards the fee for <b>${escapeHtml(f.month)}</b>.${(f.amount-f.paid)>0?' Balance of '+fmt(f.amount-f.paid)+' remains payable.':''}</p>
+    ${feeDocRowsHTML([[(f.kind?f.month:'Tuition fee — '+f.month), f.amount],['Amount paid', -f.paid],['Balance remaining', f.amount-f.paid]], f.amount)}
+    <p style="font-size:13px;line-height:1.8;">Received with thanks the sum of<b> ${fmt(f.paid)} </b>from the guardian of<b> ${escapeHtml(stu.name)} </b>towards the fee for<b> ${escapeHtml(f.month)}</b>.${(f.amount-f.paid)>0?' Balance of '+fmt(f.amount-f.paid)+' remains payable.':''}</p>
     <div style="display:flex;justify-content:space-between;margin-top:50px;font-size:12px;color:#555;"><div style="text-align:center;width:170px;"><div style="border-top:1px solid #999;padding-top:6px;">Received By (Accounts)</div></div><div style="text-align:center;width:170px;"><div style="border-top:1px solid #999;padding-top:6px;">Principal</div></div></div>
-    <div style="text-align:center;margin-top:26px;font-size:10.5px;color:#aaa;">${escapeHtml(DB.settings.schoolName)} · ${escapeHtml(DB.settings.contact||'')}</div></div>`;
+    <div style="text-align:center;margin-top:26px;font-size:10.5px;color:#aaa;">${escapeHtml(DB.settings.schoolName)}${DB.settings.contact?' · '+escapeHtml(DB.settings.contact):''}</div></div>`;
   genericPrint(html, 'Fee Receipt — '+stu.name);
   toast('Receipt ready to print ✓');
 }
@@ -5042,8 +5160,19 @@ function printFeeChallan(studentId, monthLabel){
   if(!stu){ toast('Student not found'); return; }
   const bd = feeBreakdownFor(stu, monthLabel);
   const pd = DB.paymentDetails || {};
-  const rows = [['Tuition fee — '+monthLabel+(bd.concession>0 && !bd.billedFromRecord?' (after Rs '+fmt(bd.concession).replace('Rs ','')+' concession)':''), bd.tuition]];
+  // v2.8 (A1): instalments replace the single tuition row; transport,
+  // admission and exam fees are separate lines. With none of them set the
+  // rows are identical to before.
+  const rows = [];
+  if(bd.instalments && bd.instalments.length){
+    bd.instalments.forEach(it=>rows.push(['Tuition fee — '+it.label, it.amount]));
+  } else {
+    rows.push(['Tuition fee — '+monthLabel+(bd.concession>0 && !bd.billedFromRecord?' (after Rs '+fmt(bd.concession).replace('Rs ','')+' concession)':''), bd.tuition]);
+  }
   if(bd.siblingAmt>0) rows.push(['Sibling discount ('+stu.siblingDiscount+'%)', -bd.siblingAmt]);
+  if(bd.transport>0) rows.push(['Transport — '+monthLabel, bd.transport]);
+  if(bd.admission>0) rows.push(['Admission fee (one-time)', bd.admission]);
+  (bd.examFeeLines||[]).forEach(l=>rows.push([l.label, l.balance]));
   if(bd.arrears>0) rows.push(['Unpaid tuition from previous months', bd.arrears]);
   if(bd.lateFine>0) rows.push(['Late fine', bd.lateFine]);
   if(bd.paidThisMonth>0) rows.push(['Amount already paid — '+monthLabel, -bd.paidThisMonth]);
@@ -5062,6 +5191,41 @@ function printFeeChallan(studentId, monthLabel){
     <div style="text-align:center;margin-top:26px;font-size:10.5px;color:#aaa;">${escapeHtml(DB.settings.schoolName)} · ${escapeHtml(DB.settings.contact||'')}</div></div>`;
   genericPrint(html, 'Fee Challan — '+stu.name+' — '+monthLabel);
   toast('Challan ready to print ✓');
+}
+// v2.8 (B1): bulk challan print — one challan per page for every student
+// in a class with an amount due for the chosen month. Inclusion is decided
+// by the SAME dues logic the single challan uses — feeBreakdownFor().total
+// > 0 — so a student whose only due is a transport / admission / exam-fee
+// head (no tuition due) is included as soon as that head is billed through
+// feeBreakdownFor, and a fully-paid month (total 0, "Nothing due") is
+// skipped. Students who Left are excluded, like the defaulter list.
+// printFeeChallan / feeBreakdownFor are CALLED, never modified: each
+// single challan's HTML is captured by temporarily pointing genericPrint
+// at a collector, then the lot prints as ONE document (same page-break
+// pattern as printBulkResultCards: page-break-after on every challan
+// except the last). If nobody has a due, a clear toast and nothing prints.
+function printBulkChallans(){
+  const clsEl = document.getElementById('bulkChallanClass');
+  const monthEl = document.getElementById('bulkChallanMonth');
+  const cls = clsEl ? clsEl.value : '';
+  const month = monthEl ? monthEl.value : '';
+  if(!cls || !month){ toast('Select a class and a month first'); return; }
+  const roster = DB.students.filter(s=>s.cls===cls && s.status!=='Left');
+  const included = [], skipped = [];
+  roster.forEach(s=>{
+    const bd = feeBreakdownFor(s, month);
+    if(bd.total > 0) included.push(s); else skipped.push(s);
+  });
+  if(!included.length){ toast('No challans due for Class '+cls+' — '+month+' — nothing to print'); return; }
+  const parts = [];
+  const realGenericPrint = genericPrint;
+  genericPrint = function(html){ parts.push(html); };
+  try{ included.forEach(s=>printFeeChallan(s.id, month)); }
+  finally{ genericPrint = realGenericPrint; }
+  if(parts.length !== included.length){ toast('⚠️ Could not build all challans — nothing printed'); return; }
+  const html = parts.map((p,i)=>`<div style="page-break-inside:avoid;break-inside:avoid;${i<parts.length-1?'page-break-after:always;break-after:page;':''}">${p}</div>`).join('');
+  genericPrint(html, 'Fee Challans — Class '+cls+' — '+month);
+  toast('Printing '+included.length+' challan'+(included.length===1?'':'s')+' for Class '+cls+' — '+month+(skipped.length?' — '+skipped.length+' student'+(skipped===1?'':'s')+' skipped (nothing due)':'')+' ✓');
 }
 function openFeeStructure(cls){
   const fs = (DB.feeStructure||[]).find(x=>x.cls===cls) || {};
@@ -5315,14 +5479,22 @@ function billableUniverseFor(monthLabel){
     return true;
   });
 }
+// v2.8 (A — fee heads actually billed): a student is already billed for a
+// month when a tuition record exists for that exact month OR when the
+// month's tuition was split into instalment records (their labels start
+// with the month). Without the instalment check, re-running Generate Bills
+// would create a second full tuition record on top of the instalments.
+function hasTuitionBillFor(studentId, monthLabel){
+  return (DB.fees||[]).some(f=>String(f.studentId)===String(studentId) &&
+    (f.month===monthLabel || (f.kind==='instalment' && String(f.month||'').startsWith(monthLabel+' — Instalment '))));
+}
 function billableStudentsFor(monthLabel){
-  return billableUniverseFor(monthLabel).filter(s=>
-    !(DB.fees||[]).some(f=>String(f.studentId)===String(s.id) && f.month===monthLabel));
+  return billableUniverseFor(monthLabel).filter(s=>!hasTuitionBillFor(s.id, monthLabel));
 }
 // Counts for honest toasts: how many were billed already vs still billable.
 function billCountsFor(monthLabel){
   const universe = billableUniverseFor(monthLabel);
-  const alreadyBilled = universe.filter(s=>(DB.fees||[]).some(f=>String(f.studentId)===String(s.id) && f.month===monthLabel)).length;
+  const alreadyBilled = universe.filter(s=>hasTuitionBillFor(s.id, monthLabel)).length;
   return { eligible: universe.length, alreadyBilled, billable: universe.length - alreadyBilled };
 }
 // v2.3.1 (P1-2): one honest wording for every bill-generation path. The
@@ -5356,11 +5528,34 @@ async function generateFeeBills(monthLabel, opts){
     const skipped = billCountsFor(monthLabel).alreadyBilled;
     for(const s of todo){
       const billed = studentMonthlyFee(s);
-      const payload = { studentId: s.id, month: monthLabel, amount: billed, paid: 0,
-        date: todayLocalISO(), dueDate: localISODate(target.y, target.mi, 1), method: '' };
-      const row = await apiCreate('fees', payload);
-      if(!row){ failed++; continue; } // apiCreate already toasted; a 409 race lands here as "already billed"
-      DB.fees.push(row);
+      // v2.8 (A1): when the class allows instalments (N > 1), the month's
+      // tuition is split into N equal fee records ('<month> — Instalment i
+      // of N'), each payable on its own via Collect Fee; the remainder goes
+      // to the last instalment. N=1 or unset bills exactly as before.
+      const fs = (DB.feeStructure||[]).find(x=>x.cls===s.cls) || {};
+      const nInst = Math.max(1, Math.floor(Number(fs.instalments)||1));
+      let made = false;
+      if(nInst > 1){
+        const base = Math.floor(billed / nInst);
+        for(let i=1;i<=nInst;i++){
+          const label = monthLabel+' — Instalment '+i+' of '+nInst;
+          if((DB.fees||[]).some(f=>String(f.studentId)===String(s.id) && f.month===label)) { made = true; continue; } // idempotent
+          const amt = (i===nInst) ? (billed - base*(nInst-1)) : base;
+          const row = await apiCreate('fees', { studentId: s.id, month: label, amount: amt, paid: 0,
+            date: todayLocalISO(), dueDate: localISODate(target.y, target.mi, 1), method: '', kind:'instalment' });
+          if(!row){ failed++; continue; } // apiCreate already toasted
+          DB.fees.push(row);
+          made = true;
+        }
+      } else {
+        const payload = { studentId: s.id, month: monthLabel, amount: billed, paid: 0,
+          date: todayLocalISO(), dueDate: localISODate(target.y, target.mi, 1), method: '' };
+        const row = await apiCreate('fees', payload);
+        if(!row){ failed++; continue; } // apiCreate already toasted; a 409 race lands here as "already billed"
+        DB.fees.push(row);
+        made = true;
+      }
+      if(!made) continue;
       // Convert any stored lump-sum dues into this itemised bill (see header):
       // the stored balance covered this month's charge, so move it onto the
       // record instead of counting it twice.
@@ -5372,11 +5567,40 @@ async function generateFeeBills(monthLabel, opts){
       }
       created++;
     }
-    if(!opts.quiet){
-      toast(billGenToastText(created, skipped, failed, monthLabel));
+    // v2.8 (A1): transport charges for the same month — one separate record
+    // per student with an assigned route, from the class's Transport/month
+    // fee. Labelled 'Transport — <month>' (never the bare month) so billing,
+    // arrears and challans can never mistake it for the tuition bill — the
+    // same pattern as the v2.7 library-fine label. Idempotent per
+    // student+label; no route or a zero/unset transport fee = no record.
+    // Runs for every Active student with a route, not just the tuition
+    // todo list, so a route assigned after the first run still gets billed.
+    let transportCreated = 0;
+    for(const s of DB.students){
+      if(s.status !== 'Active') continue;
+      if(!s.transportRoute) continue;
+      const fsT = (DB.feeStructure||[]).find(x=>x.cls===s.cls) || {};
+      const tAmt = Number(fsT.transport)||0;
+      if(tAmt <= 0) continue;
+      if(s.joinDate){
+        const j = monthIndexOfLabel(monthLabelOf(s.joinDate));
+        if(j && (j.y*12 + j.mi) > target.y*12 + target.mi) continue; // joined after this month
+      }
+      const tLabel = 'Transport — '+monthLabel;
+      if((DB.fees||[]).some(f=>String(f.studentId)===String(s.id) && f.kind==='transport' && f.month===tLabel)) continue;
+      const row = await apiCreate('fees', { studentId: s.id, month: tLabel, amount: tAmt, paid: 0,
+        date: todayLocalISO(), dueDate: localISODate(target.y, target.mi, 1), method: '', kind:'transport' });
+      if(!row){ failed++; continue; }
+      DB.fees.push(row);
+      transportCreated++;
     }
-    if(created) saveDB();
-    return { created, skipped, failed };
+    if(!opts.quiet){
+      let toastText = billGenToastText(created, skipped, failed, monthLabel);
+      if(transportCreated) toastText += ' · '+transportCreated+' transport charge'+(transportCreated===1?'':'s')+' added';
+      toast(toastText);
+    }
+    if(created || transportCreated) saveDB();
+    return { created, skipped, failed, transportCreated };
   } finally { billGenRunning = false; }
 }
 async function onGenerateBills(){
@@ -5400,7 +5624,10 @@ async function maybeAutoGenerateBills(){
   if(!['Admin','Accountant'].includes(DB.user.role)) return;
   if(billGenRunning) return;
   const monthLabel = new Date().toLocaleDateString('en-GB',{month:'long',year:'numeric'});
-  if(!(DB.fees||[]).some(f=>f.month===monthLabel)) return; // month not started — leave it to the explicit button
+  // v2.8 (A1): a month counts as started when any fee record exists for it,
+  // including instalment records ('<month> — Instalment i of N'), which do
+  // not carry the bare month label.
+  if(!(DB.fees||[]).some(f=>f.month===monthLabel || (f.kind==='instalment' && String(f.month||'').startsWith(monthLabel+' — Instalment ')))) return; // month not started — leave it to the explicit button
   if(!billableStudentsFor(monthLabel).length) return;
   const res = await generateFeeBills(monthLabel, { quiet:true });
   if(res.created){
@@ -5456,9 +5683,19 @@ function openCollectFee(){
 function libraryFineMonthOptions(studentId){
   return (DB.fees||[]).filter(f=>f.kind==='library-fine' && String(f.studentId)===String(studentId) && (Number(f.amount)||0)-(Number(f.paid)||0)>0).map(f=>f.month);
 }
+// v2.8 (A1): unpaid fee-head lines for a student, offered as extra "Fee
+// Month" options in the Collect Fee modal — the same mechanism as the v2.7
+// library-fine options. saveFee, cfBalanceFor and cfPrefillAmount all match
+// a fee record by student+month, so offering the head's own label lets the
+// NORMAL flow pay it down under the same balance guard — no special
+// payment path, no change to saveFee.
+function feeHeadMonthOptions(studentId){
+  return (DB.fees||[]).filter(f=>['transport','admission','exam-fee','instalment'].includes(f.kind) && String(f.studentId)===String(studentId) && (Number(f.amount)||0)-(Number(f.paid)||0)>0).map(f=>f.month);
+}
 function cfMonthOptions(studentId){
   const opts = feeMonthOptions();
   libraryFineMonthOptions(studentId).forEach(m=>{ if(!opts.includes(m)) opts.push(m); });
+  feeHeadMonthOptions(studentId).forEach(m=>{ if(!opts.includes(m)) opts.push(m); });
   return opts;
 }
 // Rebuild the month options when the student changes (their unpaid fines
@@ -5492,7 +5729,17 @@ function cfPrefillAmount(studentId){
   // overpayment is never suggested); otherwise the monthly fee as before.
   const monthEl = document.getElementById('cfMonth');
   const rec = monthEl ? feeRecordFor(s.id, monthEl.value) : null;
-  amtField.value = rec ? Math.max(0,(Number(rec.amount)||0)-(Number(rec.paid)||0)) : studentMonthlyFee(s);
+  // v2.8 (A4): a fully-paid month shows the ACTUAL fee amount (never 0).
+  // cfRefreshState still prints "Fully paid ✓" and keeps Record disabled
+  // (balance 0), so this is display-only — no payment can be recorded.
+  let prefill;
+  if(rec){
+    const bal = Math.max(0,(Number(rec.amount)||0)-(Number(rec.paid)||0));
+    prefill = bal>0 ? bal : (Number(rec.amount)||0);
+  } else {
+    prefill = studentMonthlyFee(s);
+  }
+  amtField.value = prefill;
   cfRefreshState(); // v2.5: balance line + Record button state follow every change
 }
 // v2.5: balance for the Collect Fee modal. A saved bill for the month caps
@@ -5693,6 +5940,7 @@ async function saveMaterialCharge(){
 async function deleteMaterialCharge(id){ if(!confirm('Delete this material charge record?')) return; await apiRemove('materialCharges', id); DB.materialCharges = DB.materialCharges.filter(m=>String(m.id)!==String(id)); RENDER.fees(); if(!cloudMode) saveDB(); toast('Material charge removed'); }
 
 let payMonth = new Date().toISOString().slice(0,7);
+let staffAttMonth = todayLocalISO().slice(0,7); // v2.8 (B2): month shown in the Monthly Staff Attendance table — defaults to the current month
 RENDER.staff = function(){
   const todayKey = todayLocalISO();
   // v2.4.1: ids with a SAVED staff-attendance mark for today, rebuilt on
@@ -5743,6 +5991,12 @@ RENDER.staff = function(){
     }).join('') || '<div style="color:var(--slate-soft);padding:10px 0;">No staff yet.</div>'}
   </div>
 
+  <div class="toolbar" style="margin-top:26px;"><h2 style="margin:0;font-family:'Fraunces';font-size:18px;color:var(--ink);">Monthly Staff Attendance</h2><div class="spacer"></div>
+    <div class="field"><input type="month" value="${staffAttMonth}" onchange="staffAttMonth=this.value;RENDER.staff();"></div>
+  </div>
+  <div class="section-sub" style="margin-top:2px;">Days present, absent and on leave from saved marks only — unmarked days are not counted. Read-only: marking stays in "Staff Attendance — Today" above.</div>
+  ${staffMonthlyAttendanceHTML()}
+
   <div class="toolbar" style="margin-top:26px;"><h2 style="margin:0;font-family:'Fraunces';font-size:18px;color:var(--ink);">Monthly Pay Run</h2><div class="spacer"></div>
     <div class="field"><input type="month" value="${payMonth}" onchange="payMonth=this.value;RENDER.staff();"></div>
   </div>
@@ -5766,12 +6020,12 @@ RENDER.staff = function(){
   </table></div>
   <div class="section-sub" style="margin-top:10px;">Payroll history — all months</div>
   <div class="table-wrap"><table>
-    <thead><tr><th>Month</th><th>Staff</th><th>Basic</th><th>Allowances</th><th>Deductions</th><th>Net</th><th>Paid On</th></tr></thead>
+    <thead><tr><th>Month</th><th>Staff</th><th>Basic</th><th>Allowances</th><th>Deductions</th><th>Net</th><th>Paid On</th><th></th></tr></thead>
     <tbody>
       ${(DB.payruns||[]).slice().sort((a,b)=>a.month<b.month?1:-1).slice(0,24).map(p=>{
         const st = DB.staff.find(x=>String(x.id)===String(p.staffId));
-        return `<tr><td>${escapeHtml(p.month)}</td><td>${st?escapeHtml(st.name):'Unknown'}</td><td class="tabular">${fmt(p.basic)}</td><td class="tabular">${fmt(p.allowances)}</td><td class="tabular">${fmt(p.deductions)}</td><td class="tabular" style="font-weight:700;">${fmt(p.net)}</td><td class="tabular">${friendlyDate(p.paidDate)}</td></tr>`;
-      }).join('') || '<tr><td colspan="7" style="text-align:center;padding:20px;color:var(--slate-soft);">No salary payments recorded yet.</td></tr>'}
+        return `<tr><td>${escapeHtml(p.month)}</td><td>${st?escapeHtml(st.name):'Unknown'}</td><td class="tabular">${fmt(p.basic)}</td><td class="tabular">${fmt(p.allowances)}</td><td class="tabular">${fmt(p.deductions)}</td><td class="tabular" style="font-weight:700;">${fmt(p.net)}</td><td class="tabular">${friendlyDate(p.paidDate)}</td><td style="white-space:nowrap;"><button class="icon-btn" aria-label="Delete pay run" title="Delete pay run" onclick="deletePayrun('${p.id}')">${icon('trash')}</button></td></tr>`;
+      }).join('') || '<tr><td colspan="8" style="text-align:center;padding:20px;color:var(--slate-soft);">No salary payments recorded yet.</td></tr>'}
     </tbody>
   </table></div>
 
@@ -5892,8 +6146,8 @@ function leaveSectionHTML(){
         return `<tr>
           <td>${escapeHtml(st?st.name:'Unknown')}</td>
           <td>${escapeHtml(l.type)}</td>
-          <td class="tabular">${escapeHtml(l.fromDate)}</td>
-          <td class="tabular">${escapeHtml(l.toDate)}</td>
+          <td class="tabular">${friendlyDate(l.fromDate)}</td>
+          <td class="tabular">${friendlyDate(l.toDate)}</td>
           <td class="tabular">${days}</td>
           <td>${escapeHtml(l.reason)}</td>
           <td><span class="badge ${badge}">${escapeHtml(l.status)}</span></td>
@@ -5928,7 +6182,7 @@ function openLeaveDecision(id, status){
   openModal(`
     <div class="modal-head"><h3>${status==='Approved'?'Approve':'Reject'} Leave Request</h3><button class="close-x" onclick="closeModal()" aria-label="Close">✕</button></div>
     <div class="modal-body">
-      <p><b>${escapeHtml(st?st.name:'Unknown')}</b> · ${escapeHtml(l.type)} · ${escapeHtml(l.fromDate)} to ${escapeHtml(l.toDate)} (${days} day${days===1?'':'s'})</p>
+      <p><b>${escapeHtml(st?st.name:'Unknown')}</b> · ${escapeHtml(l.type)} · ${friendlyDate(l.fromDate)} to ${friendlyDate(l.toDate)} (${days} day${days===1?'':'s'})</p>
       <p style="color:var(--slate);">Reason: ${escapeHtml(l.reason)}</p>
       <div class="field"><label>Note for the staff member (optional)</label><input id="lvNote" placeholder="e.g. Approved — please share a medical certificate on return"></div>
     </div>
@@ -5991,6 +6245,49 @@ function staffTodaySummaryText(){
   const p = today.filter(r=>r.status==='P').length, a = today.filter(r=>r.status==='A').length, l = today.filter(r=>r.status==='L').length;
   return 'Today: '+p+' present · '+a+' absent · '+l+' leave — '+today.length+' of '+DB.staff.length+' staff marked.';
 }
+// v2.8 (B2): monthly staff-attendance summary, reusing the student Monthly
+// Register's counting rule — percentages come from STORED marks only, and
+// unmarked days are never counted as present or absent. One row per staff
+// per day wins (a duplicate stored row for the same day is overwritten by
+// the later one, so a corrected mark is never double-counted). Attendance %
+// = present / marked days, exactly like the student register (leave counts
+// as a marked day, not as present). Read-only: marking stays in the
+// "Staff Attendance — Today" panel above.
+function staffMonthlySummary(monthKey){
+  const marks = {}; // staffId -> { date: status }
+  (DB.staffAttendance||[]).forEach(r=>{
+    if(!r.date || !String(r.date).startsWith(monthKey)) return;
+    if(!['P','A','L'].includes(r.status)) return;
+    const sid = String(r.staffId);
+    marks[sid] = marks[sid] || {};
+    marks[sid][r.date] = r.status;
+  });
+  return (DB.staff||[]).map(s=>{
+    const days = marks[String(s.id)] || {};
+    let p=0, a=0, l=0;
+    Object.values(days).forEach(v=>{ if(v==='P') p++; else if(v==='A') a++; else if(v==='L') l++; });
+    const total = p+a+l;
+    return { staff: s, present: p, absent: a, leave: l, marked: total, pct: total ? Math.round(p/total*100) : null };
+  });
+}
+function staffMonthlyAttendanceHTML(){
+  const monthKey = staffAttMonth || todayLocalISO().slice(0,7);
+  const monthLabel = new Date(monthKey+'-01T00:00:00').toLocaleDateString('en-GB',{month:'long',year:'numeric'});
+  const rows = staffMonthlySummary(monthKey);
+  return `<div class="table-wrap"><table>
+    <thead><tr><th>Staff</th><th style="text-align:center;">Present</th><th style="text-align:center;">Absent</th><th style="text-align:center;">Leave</th><th style="text-align:center;">Days Marked</th><th style="text-align:center;">Attendance %</th></tr></thead>
+    <tbody>
+      ${rows.map(r=>`<tr>
+        <td>${escapeHtml(r.staff.name)} <span style="color:var(--slate-soft);font-size:11.5px;">(${escapeHtml(r.staff.role)})</span></td>
+        <td class="tabular" style="text-align:center;color:var(--success);font-weight:700;">${r.present}</td>
+        <td class="tabular" style="text-align:center;color:${r.absent?'var(--danger)':'inherit'};font-weight:700;">${r.absent}</td>
+        <td class="tabular" style="text-align:center;">${r.leave}</td>
+        <td class="tabular" style="text-align:center;">${r.marked}</td>
+        <td class="tabular" style="text-align:center;font-weight:800;">${r.pct===null?'—':r.pct+'%'}</td>
+      </tr>`).join('') || '<tr><td colspan="6" style="text-align:center;padding:20px;color:var(--slate-soft);">No staff yet.</td></tr>'}
+    </tbody>
+  </table></div>`;
+}
 function setStaffAtt(id, val, btn){
   staffAttState[id] = val;
   staffAttMarked[id] = true; // v2.4.1: a tapped mark is a real mark — highlight it
@@ -6052,6 +6349,12 @@ function sendPayslipWhatsApp(id, month){
   window.open('https://wa.me/'+number+'?text='+encodeURIComponent(payslipWhatsAppText(pr, s, monthName)), '_blank');
 }
 async function deleteStaff(id){ if(!confirm('Delete this staff member? You can restore them later from Trash in Settings.')) return; const ok = await apiRemove('staff', id); if(!ok) return; DB.staff = DB.staff.filter(s=>String(s.id)!==String(id)); RENDER.staff(); saveDB(); toast('Staff record removed'); }
+// v2.8 (A7): delete a monthly pay run. Backend verified: generic
+// crud('payruns') in server.js supports DELETE (soft delete → Trash, with
+// restore/purge endpoints), trashLabel has a 'payruns' case, and the Trash
+// section lists payruns — so the deleteStaff pattern (confirm → apiRemove
+// → re-render → toast) reuses the existing Trash path, no new mechanism.
+async function deletePayrun(id){ if(!confirm('Delete this pay run? You can restore it later from Trash in Settings.')) return; const ok = await apiRemove('payruns', id); if(!ok) return; DB.payruns = (DB.payruns||[]).filter(p=>String(p.id)!==String(id)); RENDER.staff(); saveDB(); toast('Pay run deleted'); }
 let sfPhotoData = null;
 let editingStaffId = null;
 function openEditStaff(id){
@@ -6186,7 +6489,7 @@ function openIssueBook(id){
       <div style="font-size:13.5px;margin-bottom:14px;"><b>${escapeHtml(b.title)}</b> <span style="color:var(--slate-soft);">by ${escapeHtml(b.author)} — ${b.copies-b.issued} available</span></div>
       <div class="field"><label>Student</label><select id="ibStudent">${DB.students.map(s=>`<option value="${s.id}">${escapeHtml(s.name)} (${escapeHtml(s.roll)}, Class ${escapeHtml(s.cls)}-${escapeHtml(s.sec)})</option>`).join('')}</select></div>
       <div class="field"><label>Due Date</label><input type="date" id="ibDue" value="${due}"></div>
-      <div style="font-size:12px;color:var(--slate-soft);">Late returns carry a fine of Rs 10 per day.</div>
+      <div style="font-size:12px;color:var(--slate-soft);">Late returns carry a fine of Rs 10/day.</div>
     </div>
     <div class="modal-foot"><button class="btn btn-ghost" onclick="closeModal()">Cancel</button><button class="btn btn-primary" style="width:auto;" onclick="confirmIssueBook('${b.id}')">Issue Book</button></div>
   `);
@@ -6195,7 +6498,12 @@ async function confirmIssueBook(id){
   const b = DB.library.find(x=>String(x.id)===String(id));
   const studentId = document.getElementById('ibStudent').value;
   const dueDate = document.getElementById('ibDue').value;
-  const payload = { bookId: b.id, studentId, issueDate: new Date().toISOString().slice(0,10), dueDate, returnDate: null, fine: 0 };
+  // v2.8 (A5): due date cannot be before the issue date (today) — a loan
+  // issued already overdue would fine the student from day one.
+  const today0 = new Date().toISOString().slice(0,10);
+  if(!dueDate){ toast('Select a due date'); return; }
+  if(dueDate < today0){ toast('Due date cannot be before the issue date'); return; }
+  const payload = { bookId: b.id, studentId, issueDate: today0, dueDate, returnDate: null, fine: 0 };
   const row = await apiCreate('bookloans', payload);
   if(!row) return;
   DB.bookloans.push(row);
@@ -6248,7 +6556,9 @@ async function returnBook(loanId){
   let fineRecorded = true;
   if(fine>0) fineRecorded = !!(await recordLibraryFine(l, b, fine, today));
   RENDER.library(); saveDB();
-  toast(fine>0 ? 'Book returned — '+overdueDays+' days late, fine '+fmt(fine)+(fineRecorded?' — added to dues':' — ⚠️ could not be added to dues, record it manually') : 'Book returned ✓');
+  // v2.8 (A5): the fine rule (Rs 10/day) is visible in the return flow too,
+  // not just as the charged amount on a late return.
+  toast(fine>0 ? 'Book returned — '+overdueDays+' days late, fine '+fmt(fine)+' (Rs 10/day)'+(fineRecorded?' — added to dues':' — ⚠️ could not be added to dues, record it manually') : 'Book returned ✓ — on time, no fine (late returns: Rs 10/day)');
 }
 async function deleteBook(id){
   const active = (DB.bookloans||[]).some(l=>String(l.bookId)===String(id) && !l.returnDate);
@@ -6413,7 +6723,7 @@ RENDER.homework = function(){
         ${safeImgSrc(h.photo) ? `<img src="${safeImgSrc(h.photo)}" style="width:100%;border-radius:8px;margin:8px 0;border:1px solid var(--line);">` : ''}
         <p style="font-size:12.5px;color:var(--slate-soft);line-height:1.6;margin:6px 0 10px;">${escapeHtml(h.desc)}</p>
         <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:10px;">
-          <span class="badge warn">Due ${escapeHtml(h.due)}</span>
+          ${h.due && h.due!=='-' ? `<span class="badge warn">Due ${friendlyDate(h.due)}</span>` : ''}
           ${canWrite ? `<span style="display:flex;gap:2px;"><button class="icon-btn" aria-label="Edit homework" onclick="openEditHomework('${h.id}')">${icon('edit')}</button><button class="icon-btn" aria-label="Delete homework" onclick="deleteHomework('${h.id}')">${icon('trash')}</button></span>` : ''}
         </div>
         <div style="display:flex;gap:6px;flex-wrap:wrap;">
@@ -6509,7 +6819,7 @@ function hwBuildLetterheadHTML(h){
       <div style="font-size:14px;font-weight:700;color:${set.primary};text-transform:uppercase;letter-spacing:.5px;margin-bottom:14px;">Homework — Class ${escapeHtml(h.cls)} · ${escapeHtml(h.subject)}</div>
       <table style="width:100%;font-size:12.5px;margin-bottom:14px;">
         <tr><td style="color:#777;width:90px;">Title</td><td style="font-weight:700;">${escapeHtml(h.title)}</td></tr>
-        <tr><td style="color:#777;">Due Date</td><td style="font-weight:700;">${escapeHtml(h.due)}</td></tr>
+        <tr><td style="color:#777;">Due Date</td><td style="font-weight:700;">${friendlyDate(h.due)}</td></tr>
       </table>
       ${h.desc ? `<div style="font-size:13px;line-height:1.8;margin-bottom:16px;white-space:pre-wrap;text-align:${isRTLText(h.desc)?'right':'left'};direction:${isRTLText(h.desc)?'rtl':'ltr'};font-family:${isRTLText(h.desc)?"'Noto Nastaliq Urdu',":''}Arial,sans-serif;">${escapeHtml(h.desc)}</div>` : ''}
       ${safeImgSrc(h.photo) ? `<img src="${safeImgSrc(h.photo)}" style="width:100%;border-radius:8px;border:1px solid #ddd;">` : ''}
@@ -6709,17 +7019,94 @@ function printBulkIdCards(){
 }
 
 /* ---------------- EVENTS ---------------- */
+// v2.8 (B3): events calendar. Date sources (verify-first): DB.events
+// (every type, including Holiday — there is no separate holiday store)
+// plus DB.exams (each scheduled exam carries a stored date). Notices are
+// NOT calendar items: a notice's stored date is its publication date, not
+// an event date. Events/exams with no usable date ('-' or malformed) have
+// no calendar day and appear in the list only. Stored date values are
+// never changed — only how they are rendered.
+let evCalMonth = todayLocalISO().slice(0,7); // YYYY-MM shown in the calendar — defaults to the current month
+let evCalSelected = null; // YYYY-MM-DD day whose detail is shown below the grid, or null
+function evCalendarItems(){
+  const items = [];
+  (DB.events||[]).forEach(e=>{
+    if(!/^\d{4}-\d{2}-\d{2}$/.test(e.date||'')) return;
+    items.push({ date:e.date, title:e.title, kind:'Event', type:e.type||'', time:e.time||'', venue:e.venue||'', description:e.description||'', audience:e.audience||'', id:e.id });
+  });
+  (DB.exams||[]).forEach(x=>{
+    if(!/^\d{4}-\d{2}-\d{2}$/.test(x.date||'')) return;
+    items.push({ date:x.date, title:x.name, kind:'Exam', type:'Exam', time:'', venue:'', description:'', audience:'Class '+x.cls, id:x.id });
+  });
+  return items;
+}
+function evCalShift(delta){
+  const [y, m] = (evCalMonth||todayLocalISO().slice(0,7)).split('-').map(Number);
+  const d = new Date(y, m-1+delta, 1);
+  evCalMonth = d.getFullYear()+'-'+String(d.getMonth()+1).padStart(2,'0');
+  evCalSelected = null;
+  RENDER.events();
+}
+function selectEvCalDay(dateISO){
+  evCalSelected = dateISO;
+  RENDER.events();
+}
+function evCalendarHTML(){
+  const [y, m] = (evCalMonth||todayLocalISO().slice(0,7)).split('-').map(Number);
+  const daysInMonth = new Date(y, m, 0).getDate(); // v2.5 pattern — real days in month, never hard-coded
+  const firstWeekday = new Date(y, m-1, 1).getDay(); // 0 = Sunday
+  const monthLabel = new Date(y, m-1, 1).toLocaleDateString('en-GB',{month:'long',year:'numeric'});
+  const byDate = {};
+  evCalendarItems().forEach(it=>{ (byDate[it.date] = byDate[it.date] || []).push(it); });
+  const dotColor = {Holiday:'var(--success)',Exam:'var(--danger)',Meeting:'var(--warn)',Sports:'var(--slate-soft)'};
+  const cells = [];
+  for(let i=0;i<firstWeekday;i++) cells.push('<div style="min-height:64px;border:1px solid var(--line);border-radius:8px;background:#F7F4EC;"></div>');
+  for(let d=1; d<=daysInMonth; d++){
+    const dk = y+'-'+String(m).padStart(2,'0')+'-'+String(d).padStart(2,'0');
+    const items = byDate[dk] || [];
+    const isToday = dk===todayLocalISO();
+    const isSel = dk===evCalSelected;
+    cells.push(`<div onclick="selectEvCalDay('${dk}')" style="min-height:64px;border:1px solid ${isSel?'var(--gold)':isToday?'var(--primary)':'var(--line)'};border-radius:8px;padding:5px 6px;cursor:pointer;background:${isSel?'#F3EAD3':'#fff'};${isToday?'box-shadow:inset 0 0 0 1px var(--primary);':''}">
+      <div style="font-size:12px;font-weight:${isToday?'800':'600'};color:${isToday?'var(--primary)':'var(--ink)'};">${d}</div>
+      ${items.slice(0,3).map(it=>`<div style="font-size:10.5px;line-height:1.35;margin-top:2px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;"><span style="display:inline-block;width:7px;height:7px;border-radius:50%;background:${dotColor[it.type]||'var(--gold)'};margin-right:4px;"></span>${escapeHtml(it.title)}</div>`).join('')}
+      ${items.length>3?`<div style="font-size:10px;color:var(--slate-soft);margin-top:2px;">+${items.length-3} more</div>`:''}
+    </div>`);
+  }
+  const dayNames = ['Sun','Mon','Tue','Wed','Thu','Fri','Sat'];
+  let detail = '';
+  if(evCalSelected){
+    const items = byDate[evCalSelected] || [];
+    detail = `<div class="card" style="margin-top:12px;padding:14px;">
+      <h3 style="margin:0 0 10px;font-size:15px;">${friendlyDate(evCalSelected)}</h3>
+      ${items.length ? items.map(it=>`<div style="border-top:1px solid var(--line);padding:10px 0;">
+        <div style="font-weight:700;">${escapeHtml(it.title)} <span class="badge ${it.kind==='Exam'?'danger':'neutral'}" style="margin-left:6px;">${escapeHtml(it.type||it.kind)}</span></div>
+        ${it.time?`<div style="font-size:12.5px;color:var(--slate);margin-top:3px;">Time: ${escapeHtml(it.time)}</div>`:''}
+        ${it.venue?`<div style="font-size:12.5px;color:var(--slate);margin-top:2px;">Venue: ${escapeHtml(it.venue)}</div>`:''}
+        ${it.audience?`<div style="font-size:12.5px;color:var(--slate);margin-top:2px;">For: ${escapeHtml(it.audience)}</div>`:''}
+        ${it.description?`<div style="font-size:13px;line-height:1.6;margin-top:5px;">${escapeHtml(it.description)}</div>`:''}
+      </div>`).join('') : `<div style="color:var(--slate-soft);font-size:13px;">No events on this day.</div>`}
+    </div>`;
+  }
+  return `<div class="toolbar"><button class="btn btn-ghost btn-sm" onclick="evCalShift(-1)">‹ Prev</button><div class="spacer"></div><h2 style="margin:0;font-family:'Fraunces';font-size:17px;color:var(--ink);">${escapeHtml(monthLabel)}</h2><div class="spacer"></div><button class="btn btn-ghost btn-sm" onclick="evCalShift(1)">Next ›</button></div>
+  <div style="display:grid;grid-template-columns:repeat(7,1fr);gap:6px;margin-top:10px;">
+    ${dayNames.map(d=>`<div style="font-size:11px;font-weight:700;color:var(--slate-soft);text-align:center;padding:2px 0;">${d}</div>`).join('')}
+    ${cells.join('')}
+  </div>${detail}`;
+}
 RENDER.events = function(){
   const typeColor = {Holiday:'success',Exam:'danger',Meeting:'warn',Sports:'neutral'};
   content().innerHTML = `
   <div class="section-title">Events &amp; Calendar</div>
   <div class="section-sub">Upcoming school events, exams, holidays and meetings.</div>
   ${['Admin','Teacher'].includes(DB.user.role) ? `<div class="toolbar"><div class="spacer"></div><button class="btn btn-gold" onclick="openAddEvent()">${icon('plus')} Add Event</button></div>` : ''}
+  ${evCalendarHTML()}
+  <div class="toolbar" style="margin-top:26px;"><h2 style="margin:0;font-family:'Fraunces';font-size:18px;color:var(--ink);">All Events</h2></div>
   <div class="card">
     ${DB.events.slice().sort((a,b)=>a.date<b.date?-1:1).map(e=>`
       <div class="notice">
-        <div class="meta">${escapeHtml(e.date)}</div>
-        <h4>${escapeHtml(e.title)} <span class="badge ${typeColor[e.type]||'neutral'}" style="margin-left:6px;">${escapeHtml(e.type)}</span></h4>
+        <div class="meta">${friendlyDate(e.date)}${e.time?' · '+escapeHtml(e.time):''}${e.venue?' · '+escapeHtml(e.venue):''}</div>
+        <h4>${escapeHtml(e.title)} <span class="badge ${typeColor[e.type]||'neutral'}" style="margin-left:6px;">${escapeHtml(e.type)}</span>${e.audience?` <span class="badge neutral" style="margin-left:4px;">${escapeHtml(e.audience)}</span>`:''}</h4>
+        ${e.description?`<p>${escapeHtml(e.description)}</p>`:''}
         <div style="display:flex;gap:6px;flex-wrap:wrap;margin-top:8px;">
           ${['Admin','Teacher'].includes(DB.user.role) ? `<button class="btn btn-ghost btn-sm" onclick="openAddEvent('${e.id}')">${icon('edit')} Edit</button>
           <button class="btn btn-ghost btn-sm" onclick="deleteEvent('${e.id}')">${icon('trash')} Delete</button>` : ''}
@@ -6742,6 +7129,12 @@ function openAddEvent(id){
         <div class="field"><label>Date</label><input type="date" id="evDate" value="${escapeHtml(e?e.date:'')}"></div>
         <div class="field"><label>Type</label><select id="evType">${['Holiday','Exam','Meeting','Sports'].map(t=>`<option ${e&&e.type===t?'selected':''}>${t}</option>`).join('')}</select></div>
       </div>
+      <div class="grid g2">
+        <div class="field"><label>Time</label><input id="evTime" placeholder="e.g. 10:00 AM" value="${e?escapeHtml(e.time||''):''}"></div>
+        <div class="field"><label>Venue</label><input id="evVenue" placeholder="e.g. Main Hall" value="${e?escapeHtml(e.venue||''):''}"></div>
+      </div>
+      <div class="field"><label>Audience</label><select id="evAudience">${['All','All Parents','All Staff','Specific Class'].map(a=>`<option ${e&&e.audience===a?'selected':''}>${a}</option>`).join('')}</select></div>
+      <div class="field"><label>Description</label><textarea id="evDesc" rows="3" placeholder="What is happening, and anything parents or staff should know">${e?escapeHtml(e.description||''):''}</textarea></div>
     </div>
     <div class="modal-foot"><button class="btn btn-ghost" onclick="closeModal()">Cancel</button><button class="btn btn-primary" style="width:auto;" onclick="saveEvent()">${e?'Update':'Add Event'}</button></div>
   `);
@@ -6750,7 +7143,11 @@ async function saveEvent(){
   const editId = document.getElementById('evEditId').value;
   const title = document.getElementById('evTitle').value.trim();
   if(!title){toast('Enter a title');return;}
-  const payload = {title, date:document.getElementById('evDate').value||'-', type:document.getElementById('evType').value};
+  // v2.8 (B3): time / venue / description / audience ride the existing
+  // events record — the backend crud() stores the whole payload as JSONB
+  // and PUT merges, so no backend change is needed; older events simply
+  // have these fields blank.
+  const payload = {title, date:document.getElementById('evDate').value||'-', type:document.getElementById('evType').value, time:document.getElementById('evTime').value.trim(), venue:document.getElementById('evVenue').value.trim(), audience:document.getElementById('evAudience').value, description:document.getElementById('evDesc').value.trim()};
   if(editId){
     await apiUpdate('events', editId, payload);
     const e = DB.events.find(x=>String(x.id)===String(editId));
@@ -6771,11 +7168,13 @@ async function deleteEvent(id){
 }
 function eventDownloadPDF(id){
   const e = DB.events.find(x=>String(x.id)===String(id));
-  genericDownloadPDF(buildSimpleLetterheadHTML('Event · '+e.type, e.title, e.date, ''), 'event-'+e.title.replace(/\s+/g,'-')+'.pdf');
+  // v2.8 (B3): friendly date (never raw ISO) + the new time/venue/description fields on the PDF.
+  genericDownloadPDF(buildSimpleLetterheadHTML('Event · '+e.type, e.title, friendlyDate(e.date)+(e.time?' · '+e.time:'')+(e.venue?' · '+e.venue:'')+(e.audience?' · '+e.audience:''), e.description||''), 'event-'+e.title.replace(/\s+/g,'-')+'.pdf');
 }
 function eventShareWhatsApp(id){
   const e = DB.events.find(x=>String(x.id)===String(id));
-  genericShareWhatsApp(buildSimpleLetterheadHTML('Event · '+e.type, e.title, e.date, ''), 'event-'+e.title.replace(/\s+/g,'-')+'.pdf', e.title, e.title+' on '+e.date+' — '+DB.settings.schoolName);
+  // v2.8 (B3): friendly date (never raw ISO) in the shared text.
+  genericShareWhatsApp(buildSimpleLetterheadHTML('Event · '+e.type, e.title, friendlyDate(e.date)+(e.time?' · '+e.time:'')+(e.venue?' · '+e.venue:''), e.description||''), 'event-'+e.title.replace(/\s+/g,'-')+'.pdf', e.title, e.title+' on '+friendlyDate(e.date)+(e.time?' at '+e.time:'')+(e.venue?' — '+e.venue:'')+' — '+DB.settings.schoolName);
 }
 
 /* ---------------- COMPLAINTS / HELPDESK ---------------- */
@@ -6793,7 +7192,7 @@ RENDER.complaints = function(){
   <div class="card">
     ${list.map(c=>`
       <div class="notice">
-        <div class="meta">${escapeHtml(c.date)} · From: ${escapeHtml(c.from)} · <span class="badge ${priorityBadge[c.priority]||'neutral'}" style="font-size:9.5px;">${escapeHtml(c.priority||'Low')} priority</span></div>
+        <div class="meta">${friendlyDate(c.date)} · From: ${escapeHtml(c.from)} · <span class="badge ${priorityBadge[c.priority]||'neutral'}" style="font-size:9.5px;">${escapeHtml(c.priority||'Low')} priority</span></div>
         <h4>${escapeHtml(c.subject)} <span class="badge ${statusBadge[c.status]||'danger'}" style="margin-left:6px;">${escapeHtml(c.status)}</span></h4>
         <p>${escapeHtml(c.message)}</p>
         ${c.reply ? `<div style="background:#F0EADA;border-radius:8px;padding:10px 12px;margin-top:8px;font-size:12.5px;line-height:1.6;"><b style="color:var(--ink);">School's Reply:</b> ${escapeHtml(c.reply)}</div>` : ''}
@@ -6885,7 +7284,7 @@ RENDER.notices = function(){
   <div class="card">
     ${list.map(n=>`
       <div class="notice">
-        <div class="meta">${escapeHtml(n.date)} · ${escapeHtml(n.audience)}</div>
+        <div class="meta">${friendlyDate(n.date)} · ${escapeHtml(n.audience)}</div>
         <h4>${escapeHtml(n.title)}</h4>
         <p style="${isRTLText(n.body)?'direction:rtl;text-align:right;font-family:\'Noto Nastaliq Urdu\',sans-serif;':''}">${escapeHtml(n.body)}</p>
         ${safeImgSrc(n.photo) ? `<img src="${safeImgSrc(n.photo)}" style="max-width:260px;border-radius:8px;margin-top:8px;border:1px solid var(--line);">` : ''}
@@ -6972,15 +7371,15 @@ async function deleteNotice(id){
 }
 function noticePrint(id){
   const n = DB.notices.find(x=>String(x.id)===String(id));
-  genericPrint(buildSimpleLetterheadHTML('Notice', n.title, n.date+' · '+n.audience, n.body, n.photo), n.title);
+  genericPrint(buildSimpleLetterheadHTML('Notice', n.title, friendlyDate(n.date)+' · '+n.audience, n.body, n.photo), n.title);
 }
 function noticeDownloadPDF(id){
   const n = DB.notices.find(x=>String(x.id)===String(id));
-  genericDownloadPDF(buildSimpleLetterheadHTML('Notice', n.title, n.date+' · '+n.audience, n.body, n.photo), 'notice-'+n.title.replace(/\s+/g,'-')+'.pdf');
+  genericDownloadPDF(buildSimpleLetterheadHTML('Notice', n.title, friendlyDate(n.date)+' · '+n.audience, n.body, n.photo), 'notice-'+n.title.replace(/\s+/g,'-')+'.pdf');
 }
 function noticeShareWhatsApp(id){
   const n = DB.notices.find(x=>String(x.id)===String(id));
-  genericShareWhatsApp(buildSimpleLetterheadHTML('Notice', n.title, n.date+' · '+n.audience, n.body, n.photo), 'notice-'+n.title.replace(/\s+/g,'-')+'.pdf', n.title, n.title+' — '+DB.settings.schoolName);
+  genericShareWhatsApp(buildSimpleLetterheadHTML('Notice', n.title, friendlyDate(n.date)+' · '+n.audience, n.body, n.photo), 'notice-'+n.title.replace(/\s+/g,'-')+'.pdf', n.title, n.title+' — '+DB.settings.schoolName);
 }
 
 /* ---------------- REPORTS ---------------- */
@@ -7268,7 +7667,7 @@ RENDER.settings = function(){
     <div class="card">
       <div class="card-head"><h2>Institute &amp; Support</h2></div>
       <div class="field"><label>Contact Number</label><input id="stContact" value="${escapeHtml(s.contact)}"></div>
-      <div class="field"><label>Roll number prefix</label><input id="stRollPrefix" value="${escapeHtml(s.rollPrefix||'MA-')}" placeholder="MA-" style="width:120px;">
+      <div class="field"><label>Roll number prefix</label><input id="stRollPrefix" value="${escapeHtml(s.rollPrefix||'MA-')}" placeholder="e.g. MPS-" style="width:120px;">
       <div style="font-size:12px;color:var(--slate-soft);margin-top:6px;line-height:1.6;">New students get rolls like MPS-1001. Existing rolls never change.</div></div>
       <div class="field"><label>Address</label><input id="stAddr" value="${escapeHtml(s.address)}"></div>
       <div class="field"><label>Academic Year / Session</label><input id="stYear" value="${escapeHtml(DB.academicYear||'')}"></div>
@@ -7296,7 +7695,7 @@ RENDER.settings = function(){
       <div class="card-head"><h2>Classes &amp; Sections</h2></div>
       <div class="field"><label>Classes</label>
         <div style="display:flex;flex-direction:column;gap:6px;">
-          ${DB.classes.map(c=>`<div style="display:flex;align-items:center;gap:8px;font-size:13.5px;"><span style="flex:1;"><b>Class ${escapeHtml(c)}</b> <span style="color:var(--slate-soft);">(${DB.students.filter(x=>x.cls===c).length} students)</span></span><button class="btn btn-ghost btn-sm" onclick="renameClassPrompt('${escapeHtml(c)}')">Rename</button><button class="btn btn-ghost btn-sm" onclick="removeClass('${escapeHtml(c)}')">Remove</button></div>`).join('')}
+          ${DB.classes.map(c=>`<div style="display:flex;align-items:center;gap:8px;font-size:13.5px;"><span style="flex:1;"><b>Class ${escapeHtml(c)}</b> <span style="color:var(--slate-soft);">(${(n=>n+' '+plural(n,'student'))(DB.students.filter(x=>x.cls===c).length)})</span></span><button class="btn btn-ghost btn-sm" onclick="renameClassPrompt('${escapeHtml(c)}')">Rename</button><button class="btn btn-ghost btn-sm" onclick="removeClass('${escapeHtml(c)}')">Remove</button></div>`).join('')}
         </div>
       </div>
       <div style="display:flex;gap:8px;"><input id="newClassName" placeholder="New class, e.g. KG or 11" style="flex:1;padding:9px 11px;border-radius:8px;border:1.4px solid var(--line);font-size:14px;"><button class="btn btn-gold btn-sm" onclick="addClass()">Add Class</button></div>
@@ -7407,28 +7806,29 @@ function fmtTrashDate(iso){
 // (plus a name lookup for linked student/staff/book ids). All output is
 // escaped by the caller via escapeHtml().
 function trashLabel(collection, row){
-  const stuName = row.studentId ? (studentNameById(row.studentId) || 'Student #' + row.studentId) : null;
+  // v2.8 (C-ui-fixes-2): unknown student (deleted permanently) reads as 'Deleted student' — never a raw UUID.
+  const stuName = row.studentId ? (studentNameById(row.studentId) || 'Deleted student') : null;
   switch(collection){
     case 'students': return (row.name||'—') + (row.roll ? ' (' + row.roll + ')' : '') + (row.cls ? ' · Class ' + row.cls : '');
     case 'staff': return (row.name||'—') + (row.role ? ' · ' + row.role : '') + (row.subject && row.subject !== '—' ? ' · ' + row.subject : '');
     case 'fees': return (stuName || 'Fee') + (row.month ? ' · ' + row.month : '') + (row.amount != null ? ' · ' + fmt(row.amount) : '');
     case 'admissions': return (row.name||'—') + (row.cls ? ' · Class ' + row.cls : '') + (row.stage ? ' · ' + row.stage : '');
-    case 'exams': return (row.name||'—') + (row.cls ? ' · Class ' + row.cls : '') + (row.date ? ' · ' + row.date : '');
+    case 'exams': return (row.name||'—') + (row.cls ? ' · Class ' + row.cls : '') + (row.date ? ' · ' + friendlyDateOrRaw(row.date) : '');
     case 'results': return (stuName || 'Result') + (row.examName ? ' · ' + row.examName : '') + (row.subject ? ' · ' + row.subject : '') + (row.obtained != null ? ' · ' + row.obtained + '/' + (row.total ?? '—') : '');
     case 'homework': return (row.title||'—') + (row.subject ? ' · ' + row.subject : '') + (row.cls ? ' · Class ' + row.cls : '');
-    case 'notices': return (row.title||'—') + (row.date ? ' · ' + row.date : '');
-    case 'events': return (row.title||'—') + (row.date ? ' · ' + row.date : '') + (row.type ? ' · ' + row.type : '');
+    case 'notices': return (row.title||'—') + (row.date ? ' · ' + friendlyDateOrRaw(row.date) : '');
+    case 'events': return (row.title||'—') + (row.date ? ' · ' + friendlyDateOrRaw(row.date) : '') + (row.type ? ' · ' + row.type : '');
     case 'library': return (row.title||'—') + (row.author ? ' — ' + row.author : '');
     case 'transport': return (row.route||'—') + (row.driver ? ' · ' + row.driver : '');
     case 'payruns': return (row.staffId ? (staffNameById(row.staffId) || 'Staff #' + row.staffId) : 'Payrun') + (row.month ? ' · ' + row.month : '') + (row.net != null ? ' · ' + fmt(row.net) : '');
-    case 'bookloans': return (stuName || 'Loan') + (row.bookId ? ' · ' + (bookTitleById(row.bookId) || 'Book #' + row.bookId) : '') + (row.dueDate ? ' · due ' + row.dueDate : '');
-    case 'expenses': return (row.title||'—') + (row.amount != null ? ' · ' + fmt(row.amount) : '') + (row.date ? ' · ' + row.date : '');
-    case 'registrations': return (stuName || 'Registration') + (row.amount != null ? ' · ' + fmt(row.amount) : '') + (row.date ? ' · ' + row.date : '');
+    case 'bookloans': return (stuName || 'Loan') + (row.bookId ? ' · ' + (bookTitleById(row.bookId) || 'Book #' + row.bookId) : '') + (row.dueDate ? ' · due ' + friendlyDateOrRaw(row.dueDate) : '');
+    case 'expenses': return (row.title||'—') + (row.amount != null ? ' · ' + fmt(row.amount) : '') + (row.date ? ' · ' + friendlyDateOrRaw(row.date) : '');
+    case 'registrations': return (stuName || 'Registration') + (row.amount != null ? ' · ' + fmt(row.amount) : '') + (row.date ? ' · ' + friendlyDateOrRaw(row.date) : '');
     case 'materialcharges': return (stuName || 'Material charge') + (row.item ? ' · ' + row.item : '') + (row.amount != null ? ' · ' + fmt(row.amount) : '');
     case 'complaints': return (row.subject||'—') + (row.from ? ' · ' + row.from : '');
     case 'timetables': return 'Class ' + (row.cls || '—') + ' timetable';
-    case 'certificates': return (stuName || (row.studentName||'Certificate')) + (row.type ? ' · ' + (CERT_TYPES[row.type] || row.type) : '') + (row.certNo ? ' · ' + row.certNo : '') + (row.issueDate ? ' · ' + row.issueDate : '');
-    case 'leaves': return (row.staffId ? (staffNameById(row.staffId) || 'Staff #' + row.staffId) : 'Leave') + (row.type ? ' · ' + row.type : '') + (row.fromDate ? ' · ' + row.fromDate + ' to ' + (row.toDate || '—') : '') + (row.status ? ' · ' + row.status : '');
+    case 'certificates': return (stuName || (row.studentName||'Certificate')) + (row.type ? ' · ' + (CERT_TYPES[row.type] || row.type) : '') + (row.certNo ? ' · ' + row.certNo : '') + (row.issueDate ? ' · ' + friendlyDateOrRaw(row.issueDate) : '');
+    case 'leaves': return (row.staffId ? (staffNameById(row.staffId) || 'Staff #' + row.staffId) : 'Leave') + (row.type ? ' · ' + row.type : '') + (row.fromDate ? ' · ' + friendlyDateOrRaw(row.fromDate) + ' to ' + (row.toDate ? friendlyDateOrRaw(row.toDate) : '—') : '') + (row.status ? ' · ' + row.status : '');
     default: return row.name || row.title || row.subject || ('Record ' + row.id);
   }
 }
